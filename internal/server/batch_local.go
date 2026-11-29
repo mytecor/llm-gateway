@@ -458,6 +458,9 @@ func (q *localBatchQueue) inference(ctx context.Context, job *localBatchJob, row
 	if body.Error.Code == "batch_wait_for_slot" && ctx.Err() == nil {
 		return localBatchProgress{Attempts: row.attempts - 1, Due: time.Now().Add(time.Second)}
 	}
+	if body.Error.Code == "provider_cooling" && ctx.Err() == nil {
+		return localBatchProgress{Attempts: row.attempts - 1, Due: time.Now().Add(5 * time.Second)}
+	}
 	if transient && row.attempts < localBatchAttempts && ctx.Err() == nil {
 		seconds, _ := strconv.Atoi(response.header.Get("Retry-After"))
 		backoff := 15 * time.Second << (row.attempts - 1)

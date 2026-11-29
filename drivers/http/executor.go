@@ -11,6 +11,7 @@ import (
 	"io"
 	"math/rand/v2"
 	"net/url"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -31,6 +32,7 @@ type ProviderConfig struct {
 	APIKey                string                     `json:"api_key,omitempty"`
 	RequestTimeoutSeconds int                        `json:"request_timeout_seconds,omitempty"`
 	BifrostMaxRetries     int                        `json:"bifrost_max_retries,omitempty"`
+	StreamUpstream        bool                       `json:"stream_upstream,omitempty"`
 	AllowPrivateNetwork   bool                       `json:"allow_private_network,omitempty"`
 	Headers               map[string]string          `json:"headers,omitempty"`
 	StripParams           []string                   `json:"strip_params,omitempty"`
@@ -104,6 +106,7 @@ type rawProviderConfig struct {
 	APIKey                string                     `json:"api_key,omitempty"`
 	RequestTimeoutSeconds int                        `json:"request_timeout_seconds,omitempty"`
 	BifrostMaxRetries     int                        `json:"bifrost_max_retries,omitempty"`
+	StreamUpstream        bool                       `json:"stream_upstream,omitempty"`
 	AllowPrivateNetwork   bool                       `json:"allow_private_network,omitempty"`
 	Headers               map[string]string          `json:"headers,omitempty"`
 	StripParams           []string                   `json:"strip_params,omitempty"`
@@ -200,6 +203,7 @@ func ValidateProviderConfig(msg inboundMessage) (ProviderConfig, *CatalogSource,
 		APIKey:                raw.APIKey,
 		RequestTimeoutSeconds: timeoutSeconds,
 		BifrostMaxRetries:     raw.BifrostMaxRetries,
+		StreamUpstream:        raw.StreamUpstream,
 		AllowPrivateNetwork:   raw.AllowPrivateNetwork,
 		Headers:               raw.Headers,
 		StripParams:           raw.StripParams,
@@ -227,6 +231,7 @@ func ValidateProviderConfig(msg inboundMessage) (ProviderConfig, *CatalogSource,
 		APIKey:                raw.APIKey,
 		RequestTimeoutSeconds: raw.RequestTimeoutSeconds,
 		BifrostMaxRetries:     raw.BifrostMaxRetries,
+		StreamUpstream:        raw.StreamUpstream,
 		AllowPrivateNetwork:   raw.AllowPrivateNetwork,
 		Headers:               raw.Headers,
 		StripParams:           raw.StripParams,
@@ -428,6 +433,9 @@ func (e *Executor) do(ctx context.Context, providerID, nativeModel, kind string,
 	// The adapter keeps transport cancellation synchronous and request-local.
 	switch kind {
 	case "chat":
+		if provider.StreamUpstream {
+			return e.doChatViaStream(ctx, providerID, nativeModel, body, singleAttempt)
+		}
 		chatRequest, callErr := e.chatRequest(bfContext, providerID, nativeModel, body)
 		if callErr != nil {
 			callErr.Log = "provider_request_rejected"
@@ -458,6 +466,211 @@ func (e *Executor) do(ctx context.Context, providerID, nativeModel, kind string,
 		return marshalSanitized(response, "")
 	default:
 		return nil, &CallError{Class: "invalid_response", Status: 400, Log: "provider_request_rejected"}
+	}
+}
+
+func (e *Executor) doChatViaStream(ctx context.Context, providerID, nativeModel string, body []byte, singleAttempt bool) ([]byte, *CallError) {
+	streamBody, err := sjson.SetBytes(body, "stream", true)
+	if err != nil {
+		return nil, &CallError{Class: "invalid_response", Status: 400, Detail: err.Error(), Log: "provider_request_rejected"}
+	}
+	streamBody, _ = sjson.SetBytes(streamBody, "stream_options.include_usage", true)
+
+	provider := e.providers[providerID]
+	firstByteTimeout := 40 * time.Second
+	if provider.RequestTimeoutSeconds > 0 {
+		if reqTimeout := time.Duration(provider.RequestTimeoutSeconds) * time.Second; reqTimeout < firstByteTimeout {
+			firstByteTimeout = reqTimeout
+		}
+	}
+	idleTimeout := 20 * time.Second
+
+	streamCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	chunks, callErr := e.stream(streamCtx, providerID, nativeModel, "chat", streamBody, idleTimeout, singleAttempt)
+	if callErr != nil {
+		return nil, callErr
+	}
+
+	timer := time.NewTimer(firstByteTimeout)
+	defer timer.Stop()
+	resetTimer := func(d time.Duration) {
+		if !timer.Stop() {
+			select {
+			case <-timer.C:
+			default:
+			}
+		}
+		timer.Reset(d)
+	}
+
+	type aggToolCall struct {
+		index     int
+		id        string
+		typ       string
+		name      string
+		arguments strings.Builder
+	}
+	var (
+		sawChunk     bool
+		id           string
+		created      int64
+		role         = "assistant"
+		content      strings.Builder
+		reasoning    strings.Builder
+		finishReason string
+		usage        json.RawMessage
+		toolCalls    = map[int]*aggToolCall{}
+	)
+
+	for {
+		select {
+		case <-ctx.Done():
+			return nil, classifyBifrostError(ctx, nil)
+		case <-timer.C:
+			cancel()
+			return nil, &CallError{Class: "timeout", Status: 504, Scope: "provider", Detail: "upstream stream timed out", Log: "upstream_request_failed"}
+		case chunk, ok := <-chunks:
+			if !ok {
+				if !sawChunk {
+					return nil, &CallError{Class: "invalid_response", Status: 502, Scope: "provider", Detail: "empty upstream stream", Log: "upstream_request_failed"}
+				}
+				message := map[string]any{
+					"role":    role,
+					"content": content.String(),
+				}
+				if reasoning.Len() > 0 {
+					message["reasoning_content"] = reasoning.String()
+				}
+				if len(toolCalls) > 0 {
+					indices := make([]int, 0, len(toolCalls))
+					for idx := range toolCalls {
+						indices = append(indices, idx)
+					}
+					sort.Ints(indices)
+					calls := make([]map[string]any, 0, len(indices))
+					for _, idx := range indices {
+						tc := toolCalls[idx]
+						typ := tc.typ
+						if typ == "" {
+							typ = "function"
+						}
+						calls = append(calls, map[string]any{
+							"id":   tc.id,
+							"type": typ,
+							"function": map[string]any{
+								"name":      tc.name,
+								"arguments": tc.arguments.String(),
+							},
+						})
+					}
+					message["tool_calls"] = calls
+				}
+				var fr any
+				if finishReason != "" {
+					fr = finishReason
+				}
+				resp := map[string]any{
+					"id":      id,
+					"object":  "chat.completion",
+					"created": created,
+					"model":   nativeModel,
+					"choices": []map[string]any{{
+						"index":         0,
+						"message":       message,
+						"finish_reason": fr,
+					}},
+				}
+				if len(usage) > 0 && string(usage) != "null" {
+					resp["usage"] = usage
+				}
+				out, marshalErr := json.Marshal(resp)
+				if marshalErr != nil {
+					return nil, &CallError{Class: "invalid_response", Status: 502, Detail: marshalErr.Error(), Scope: "provider"}
+				}
+				return out, nil
+			}
+			if chunk.Err != nil {
+				return nil, chunk.Err
+			}
+			if len(chunk.Data) == 0 {
+				continue
+			}
+			sawChunk = true
+			resetTimer(idleTimeout)
+
+			var parsed struct {
+				ID      string          `json:"id"`
+				Created int64           `json:"created"`
+				Usage   json.RawMessage `json:"usage"`
+				Choices []struct {
+					FinishReason string `json:"finish_reason"`
+					Delta        struct {
+						Role             string `json:"role"`
+						Content          string `json:"content"`
+						ReasoningContent string `json:"reasoning_content"`
+						Reasoning        string `json:"reasoning"`
+						ToolCalls        []struct {
+							Index    int    `json:"index"`
+							ID       string `json:"id"`
+							Type     string `json:"type"`
+							Function struct {
+								Name      string `json:"name"`
+								Arguments string `json:"arguments"`
+							} `json:"function"`
+						} `json:"tool_calls"`
+					} `json:"delta"`
+				} `json:"choices"`
+			}
+			if err := json.Unmarshal(chunk.Data, &parsed); err != nil {
+				continue
+			}
+			if parsed.ID != "" {
+				id = parsed.ID
+			}
+			if parsed.Created != 0 {
+				created = parsed.Created
+			}
+			if len(parsed.Usage) > 0 && string(parsed.Usage) != "null" {
+				usage = parsed.Usage
+			}
+			if len(parsed.Choices) > 0 {
+				c0 := parsed.Choices[0]
+				if c0.FinishReason != "" {
+					finishReason = c0.FinishReason
+				}
+				if c0.Delta.Role != "" {
+					role = c0.Delta.Role
+				}
+				if c0.Delta.Content != "" {
+					content.WriteString(c0.Delta.Content)
+				}
+				if c0.Delta.ReasoningContent != "" {
+					reasoning.WriteString(c0.Delta.ReasoningContent)
+				} else if c0.Delta.Reasoning != "" {
+					reasoning.WriteString(c0.Delta.Reasoning)
+				}
+				for _, tc := range c0.Delta.ToolCalls {
+					existing := toolCalls[tc.Index]
+					if existing == nil {
+						existing = &aggToolCall{index: tc.Index}
+						toolCalls[tc.Index] = existing
+					}
+					if tc.ID != "" {
+						existing.id = tc.ID
+					}
+					if tc.Type != "" {
+						existing.typ = tc.Type
+					}
+					if tc.Function.Name != "" {
+						existing.name += tc.Function.Name
+					}
+					if tc.Function.Arguments != "" {
+						existing.arguments.WriteString(tc.Function.Arguments)
+					}
+				}
+			}
+		}
 	}
 }
 

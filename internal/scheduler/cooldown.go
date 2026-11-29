@@ -49,6 +49,7 @@ func halfOpenBusyError() *model.CallError {
 	return &model.CallError{
 		Class:  model.ErrorUpstream,
 		Status: 503,
+		Code:   "provider_cooling",
 		Cause:  errors.New("provider half-open probe already in flight"),
 	}
 }

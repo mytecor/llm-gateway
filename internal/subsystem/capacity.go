@@ -8,7 +8,11 @@ import (
 	"github.com/mytecor/llm-gateway/internal/telemetry"
 )
 
-const defaultCapacityHalveCooldown = 5 * time.Second
+const (
+	defaultInitialCapacity     = 4
+	defaultMaxDynamicCapacity  = 64
+	defaultCapacityHalveCooldown = 5 * time.Second
+)
 
 // ProviderCapacity owns global provider limits and their live reservations.
 // Balancing and metrics read the same count; only a permit can release a slot.
@@ -57,14 +61,17 @@ func (c *ProviderCapacity) configuredLimit(provider string) int {
 	if n := c.limits[provider]; n > 0 {
 		return n
 	}
-	return 16
+	return defaultMaxDynamicCapacity
 }
 
 func (c *ProviderCapacity) limit(provider string) int {
 	if n := c.effectiveLimits[provider]; n > 0 {
 		return n
 	}
-	return c.configuredLimit(provider)
+	if n := c.limits[provider]; n > 0 {
+		return n
+	}
+	return defaultInitialCapacity
 }
 
 func (c *ProviderCapacity) SetLimit(provider string, n int) {

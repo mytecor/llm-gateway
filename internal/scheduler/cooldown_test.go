@@ -225,8 +225,8 @@ func TestHalfOpenRecoveryAdmitsSingleProbeNoStampede(t *testing.T) {
 		t.Fatalf("expected no calls to re-cooled provider a, got %d -> %d", prevA, aCalls.Load())
 	}
 
-	// 3. Advance past second cooldown -> next half-open probe succeeds -> transitions to Open.
-	advance(cooldown + time.Second)
+	// 3. Advance past doubled cooldown after failed half-open probe -> next probe succeeds -> transitions to Open.
+	advance(2*cooldown + time.Second)
 	probeMode.Store(2)
 	probeRelease = make(chan struct{})
 

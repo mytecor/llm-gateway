@@ -67,6 +67,7 @@ var legacyDriverKeys = map[string]bool{
 	"vertex_project_id": true, "vertex_project_number": true,
 	"vertex_region": true, "vertex_auth_credentials": true,
 	"request_timeout_seconds": true, "bifrost_max_retries": true,
+	"stream_upstream": true,
 	"allow_private_network": true, "headers": true, "strip_params": true,
 	"set_params": true, "profile": true, "cdp_url": true, "account": true,
 	"state_dir": true, "cdp_header_env": true, "heal": true,

@@ -31,6 +31,7 @@ type Runner struct {
 	halfOpen     map[cooldownKey]*halfOpenState
 	probeSeq     uint64
 	authStreaks  map[string]int
+	failStreaks  map[cooldownKey]int
 	leases       *subsystem.LeaseStore
 	scores       *subsystem.ScoreStore
 	hedgeLatency *subsystem.HedgeLatencyStore
@@ -101,7 +102,8 @@ func New(plan policy.RuntimePlan, deps Dependencies) *Runner {
 	runner := &Runner{
 		plan: plan, catalog: deps.Catalog, executor: deps.Executor, logger: deps.Logger,
 		now: time.Now, sleep: sleepContext, cooling: make(map[cooldownKey]time.Time),
-		retryAfter: make(map[cooldownKey]time.Time), halfOpen: make(map[cooldownKey]*halfOpenState), authStreaks: make(map[string]int),
+		retryAfter: make(map[cooldownKey]time.Time), halfOpen: make(map[cooldownKey]*halfOpenState),
+		authStreaks: make(map[string]int), failStreaks: make(map[cooldownKey]int),
 		metrics: deps.Metrics, capacity: deps.Capacity, scores: deps.Scores,
 		hedgeLatency: deps.HedgeLatency,
 		leases:       deps.Leases, affinity: deps.Affinity, admission: deps.Admission, ownsAffinity: ownsAffinity,
@@ -112,7 +114,9 @@ func New(plan policy.RuntimePlan, deps Dependencies) *Runner {
 		registry.UseCatalog(deps.Catalog)
 	}
 	for id, p := range plan.Providers {
-		runner.capacity.SetLimit(id, p.MaxConcurrent)
+		if p.MaxConcurrent > 0 {
+			runner.capacity.SetLimit(id, p.MaxConcurrent)
+		}
 		runner.metrics.ObserveProviderEWMATTFT(id, time.Duration(runner.scores.LatencyOf(id)*float64(time.Second)))
 	}
 	return runner
@@ -421,6 +425,12 @@ func (r *Runner) runGeneration(ctx context.Context, logical string, request mode
 		return nil, noCompatibleProvider()
 	}
 	runtime := newRouteRuntimeWithExclude(entry, budget, exclude)
+	if budget == nil && model.RequestPriority(ctx) == model.PriorityBackground &&
+		entry.RouteTimeout > 0 && entry.RouteTimeout < 5*time.Minute {
+		deadline := time.Now().Add(5 * time.Minute)
+		runtime.deadline = deadline
+		runtime.budget.deadline = deadline
+	}
 	release, admitErr := r.admit(ctx, logical, runtime, request.Serial && runtime.budget.calls == 0)
 	if admitErr != nil {
 		return nil, admitErr
@@ -711,10 +721,25 @@ func (r *Runner) record(ctx context.Context, providerID, nativeModel string, cal
 		delete(r.halfOpen, key)
 		delete(r.halfOpen, providerKey)
 		delete(r.authStreaks, providerID)
+		delete(r.failStreaks, key)
+		delete(r.failStreaks, providerKey)
 	} else if policy.AllRetryableClasses()[callErr.Class] {
 		delete(r.halfOpen, key)
 		delete(r.halfOpen, providerKey)
 		cooldown = max(r.plan.Providers[providerID].Cooldown, callErr.RetryAfter)
+		if wasHalfOpen && cooldown > 0 {
+			streak := r.failStreaks[key] + 1
+			r.failStreaks[key] = streak
+			expCooldown := cooldown << min(streak, 4)
+			if expCooldown > 5*time.Minute {
+				expCooldown = 5 * time.Minute
+			}
+			if cooldown < expCooldown {
+				cooldown = expCooldown
+			}
+		} else if !wasHalfOpen {
+			delete(r.failStreaks, key)
+		}
 		// Auth/billing failures (401/402/403) affect the entire provider across models
 		// and back off exponentially (10m -> 20m -> 40m -> ... -> 6h) so dead keys
 		// or empty balances stop poisoning live requests every 10 minutes.
