@@ -369,9 +369,9 @@ func (b *batchServer) openAIContent(w http.ResponseWriter, r *http.Request) {
 	b.serveResults(w, r, id, &file)
 }
 
-func openAIBatchStatus(id string, file openAIInputFile, result batchproto.Result) map[string]any {
+func batchStatusName(state string) string {
 	status := "validating"
-	switch result.State {
+	switch state {
 	case "JOB_STATE_RUNNING", "JOB_STATE_UPDATING":
 		status = "in_progress"
 	case "JOB_STATE_SUCCEEDED", "JOB_STATE_PARTIALLY_SUCCEEDED":
@@ -385,6 +385,11 @@ func openAIBatchStatus(id string, file openAIInputFile, result batchproto.Result
 	case "JOB_STATE_CANCELLING":
 		status = "cancelling"
 	}
+	return status
+}
+
+func openAIBatchStatus(id string, file openAIInputFile, result batchproto.Result) map[string]any {
+	status := batchStatusName(result.State)
 	completed, _ := strconv.Atoi(result.Successful)
 	failed, _ := strconv.Atoi(result.Failed)
 	var output any

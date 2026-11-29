@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"os"
@@ -32,6 +33,7 @@ var (
 const batchInputFile = "requests.jsonl"
 
 type batchServer struct {
+	logger    *slog.Logger
 	local     *localBatchQueue
 	settings  config.BatchConfig
 	executor  model.Executor
@@ -58,7 +60,7 @@ func (s *Server) EnableBatch(executor model.Executor) error {
 	if s.config.Raw.Batch == nil {
 		return nil
 	}
-	b := &batchServer{settings: *s.config.Raw.Batch, executor: executor, transfers: make(chan struct{}, 16), large: make(chan struct{}, 2)}
+	b := &batchServer{logger: s.logger, settings: *s.config.Raw.Batch, executor: executor, transfers: make(chan struct{}, 16), large: make(chan struct{}, 2)}
 	if err := os.MkdirAll(b.settings.StateDir, 0o700); err != nil {
 		return err
 	}
@@ -517,7 +519,16 @@ func (b *batchServer) submit(w http.ResponseWriter, r *http.Request) {
 }
 
 func (b *batchServer) writeBatchStatus(w http.ResponseWriter, status int, id string, record batchRecord, result batchproto.Result) {
-	if file, err := b.readOpenAIFile(id); err == nil {
+	file, fileErr := b.readOpenAIFile(id)
+	if record.Backend != "gateway" {
+		var total any
+		var created int64
+		if fileErr == nil {
+			total, created = len(file.IDs), file.At
+		}
+		logBatchStatus(b.logger, b.settings.Client, id, record, result, total, created, nil)
+	}
+	if fileErr == nil {
 		reply := openAIBatchStatus(id, file, result)
 		if len(record.Metadata) != 0 {
 			reply["metadata"] = record.Metadata
@@ -549,7 +560,7 @@ func (b *batchServer) status(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if record.Backend == "gateway" {
-		result, err := b.local.status(b.jobKey(id))
+		result, err := b.local.status(b.jobKey(id), id)
 		if err != nil {
 			batchReadError(w, err)
 			return

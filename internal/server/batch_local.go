@@ -33,6 +33,7 @@ const (
 type localBatchContext struct{}
 
 type localBatchJob struct {
+	ID       string      `json:"id,omitempty"`
 	Record   batchRecord `json:"record"`
 	Owner    string      `json:"owner"`
 	Accepted time.Time   `json:"accepted"`
@@ -133,6 +134,9 @@ func (q *localBatchQueue) restore() error {
 			return err
 		}
 		q.register(job)
+		if !localBatchFinished(job) {
+			q.observe(job)
+		}
 	}
 	return nil
 }
@@ -190,7 +194,7 @@ func (q *localBatchQueue) submit(b *batchServer, id string, record batchRecord) 
 	if existing := q.jobs[key]; existing != nil {
 		return localBatchStatus(existing), nil
 	}
-	job := &localBatchJob{Record: record, Owner: b.settings.Client, Accepted: time.Now().UTC()}
+	job := &localBatchJob{ID: id, Record: record, Owner: b.settings.Client, Accepted: time.Now().UTC()}
 	if err := q.load(job, key); err != nil {
 		return batchproto.Result{}, err
 	}
@@ -212,18 +216,40 @@ func (q *localBatchQueue) submit(b *batchServer, id string, record batchRecord) 
 		}
 	}
 	q.register(job)
+	q.observe(job)
 	q.signal()
 	return localBatchStatus(job), nil
 }
 
-func (q *localBatchQueue) status(key string) (batchproto.Result, error) {
+func (q *localBatchQueue) status(key, id string) (batchproto.Result, error) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	job := q.jobs[key]
 	if job == nil {
 		return batchproto.Result{}, os.ErrNotExist
 	}
+	job.ID = id
+	q.observe(job)
 	return localBatchStatus(job), nil
+}
+
+func (q *localBatchQueue) observe(job *localBatchJob) {
+	if job.ID == "" {
+		return
+	}
+	var progress batchRowActivity
+	for _, row := range job.rows {
+		switch {
+		case row.running:
+			progress.running++
+		case row.status == 0 && row.attempts > 0 && !row.due.IsZero():
+			progress.retrying++
+		case row.status == 0:
+			progress.queued++
+		}
+	}
+	logBatchStatus(q.server.logger, job.Owner, job.ID, job.Record, localBatchStatus(job),
+		len(job.rows), job.Accepted.Unix(), &progress)
 }
 
 func localBatchStatus(job *localBatchJob) batchproto.Result {
@@ -284,6 +310,8 @@ func (q *localBatchQueue) dispatch(ctx context.Context) {
 				progress := localRowFailure(row, 504, exhausted, true)
 				if err := q.persist(job, i, progress); err != nil {
 					q.server.logger.Error("batch state write failed", "model", logical)
+				} else {
+					q.observe(job)
 				}
 				continue
 			}
@@ -359,6 +387,8 @@ func (q *localBatchQueue) execute(ctx context.Context, job *localBatchJob, i int
 		q.server.logger.Error("batch state write failed", "model", job.Record.Model)
 		// Re-read errors on the next scan after a bounded delay.
 		row.due = time.Now().Add(time.Minute)
+	} else if result.Status != 0 || result.Attempts > 0 {
+		q.observe(job)
 	}
 	q.signal()
 }
