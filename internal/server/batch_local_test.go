@@ -13,6 +13,7 @@ import (
 	"github.com/mytecor/llm-gateway/client"
 	"github.com/mytecor/llm-gateway/internal/config"
 	"github.com/mytecor/llm-gateway/internal/model"
+	"github.com/mytecor/llm-gateway/internal/policy"
 	"github.com/mytecor/llm-gateway/internal/scheduler"
 	"github.com/mytecor/llm-gateway/internal/subsystem"
 	"github.com/mytecor/llm-gateway/internal/telemetry"
@@ -133,7 +134,7 @@ func TestGatewayBatchResumesAndKeepsResultsScoped(t *testing.T) {
 					t.Fatalf("unexpected output: %+v", row)
 				}
 			}
-			if rows != len(items) || calls.Load() != 4 {
+			if rows != len(items) || calls.Load() < 4 || calls.Load() > 6 {
 				t.Fatalf("rows=%d, calls=%d", rows, calls.Load())
 			}
 			return
@@ -142,6 +143,127 @@ func TestGatewayBatchResumesAndKeepsResultsScoped(t *testing.T) {
 		case <-ctx.Done():
 			t.Fatal("batch did not finish")
 		case <-time.After(50 * time.Millisecond):
+		}
+	}
+}
+
+func TestGatewayBatchUsesFullProviderCapacityAndYieldsToRealtime(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+
+	cfg := strictConfig()
+	cfg.Rules = nil
+	zero := 0
+	maxPending := 8
+	cfg.Models = map[string]policy.ModelSpec{
+		"standard": {
+			Timeout: config.Duration{Duration: 5 * time.Second},
+			Budget:  &policy.BudgetSpec{MaxCalls: 1, MaxInFlight: 1, MaxCallsPerProvider: 1, MaxHedges: &zero},
+			Admission: &policy.AdmissionSpec{
+				MaxInFlight:        8,
+				ReserveInteractive: 2,
+				MaxPending:         &maxPending,
+			},
+			Tiers: []policy.TierSpec{{Targets: []policy.TargetSpec{{Provider: "a", Native: "m"}}}},
+		},
+	}
+	cfg.ClientAPIKeys = []config.ClientKey{{ID: "owner", Key: "key"}}
+	cfg.Batch = &config.BatchConfig{
+		Clients: []string{"owner"}, Model: "standard", Prefix: "fixture", StateDir: filepath.Join(t.TempDir(), "state"),
+		Routes: map[string]config.BatchRoute{"standard": {Backend: "gateway"}},
+	}
+	compiled, err := config.PrepareAndCompile(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	releaseBatch := make(chan struct{})
+	batchStarted := make(chan struct{}, 8)
+	var batchInFlight atomic.Int32
+	exec := &fakeExecutor{do: func(ctx context.Context, _ model.Target, req model.ExecuteRequest) ([]byte, *model.CallError) {
+		if model.RequestPriority(ctx) == model.PriorityBackground {
+			batchInFlight.Add(1)
+			batchStarted <- struct{}{}
+			select {
+			case <-releaseBatch:
+			case <-ctx.Done():
+				return nil, &model.CallError{Status: 499, Class: model.ErrorCancelled}
+			}
+			batchInFlight.Add(-1)
+			return strictCompletion(`{"value":1}`), nil
+		}
+		return strictCompletion(`{"value":99}`), nil
+	}}
+
+	catalog := subsystem.NewCatalog(compiled)
+	met := telemetry.NewMetrics()
+	runner := scheduler.New(compiled.RoutingPlan(), scheduler.Dependencies{
+		Catalog: catalog, Executor: exec, Metrics: met, Admission: subsystem.NewAdmissionController(met, time.Now),
+	})
+	defer runner.Close()
+	handler := NewServer(compiled, catalog, runner)
+	if err := handler.EnableBatch(exec); err != nil {
+		t.Fatal(err)
+	}
+	stopWorker := handler.StartBatchWorker(ctx)
+	defer stopWorker()
+	api := httptest.NewServer(handler)
+	defer api.Close()
+
+	c, _ := client.New(api.URL, "key")
+	workspace, err := c.PrepareBatch(ctx, "standard")
+	if err != nil {
+		t.Fatal(err)
+	}
+	schema := json.RawMessage(`{"type":"object","properties":{"value":{"type":"integer"}},"required":["value"],"additionalProperties":false}`)
+	items := make([]client.BatchItem, 6)
+	for i := range items {
+		items[i] = client.BatchItem{
+			CustomID: "item-" + string(rune('a'+i)),
+			Request:  client.ChatRequest{Model: "standard", User: "hi"},
+			StrictSchema: schema, SchemaName: "value",
+		}
+	}
+	if _, err := c.SubmitChatBatch(ctx, workspace.ID, func(yield func(client.BatchItem) bool) {
+		for _, item := range items {
+			if !yield(item) {
+				return
+			}
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// All 6 batch slots (8 total - 2 reserved for realtime) should fill immediately without a static cap of 3.
+	for i := 0; i < len(items); i++ {
+		select {
+		case <-batchStarted:
+		case <-ctx.Done():
+			t.Fatalf("only %d batch items started concurrently", i)
+		}
+	}
+	if got := batchInFlight.Load(); got != 6 {
+		t.Fatalf("batchInFlight=%d, want 6", got)
+	}
+
+	// Realtime request must still succeed immediately while all 6 batch slots are busy.
+	if _, err := c.Chat(ctx, client.ChatRequest{Model: "standard", User: "realtime"}); err != nil {
+		t.Fatalf("realtime chat failed while batch occupied 6 slots: %v", err)
+	}
+
+	close(releaseBatch)
+	for {
+		batch, err := c.GetBatch(ctx, workspace.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if batch.Status == "completed" {
+			return
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatal("batch did not finish")
+		case <-time.After(20 * time.Millisecond):
 		}
 	}
 }

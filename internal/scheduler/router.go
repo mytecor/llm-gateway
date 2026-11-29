@@ -360,6 +360,32 @@ func (r *Runner) RouteCapacity(logical string) int {
 	return adm.MaxInFlight
 }
 
+// BatchCapacity returns the effective concurrency limit for background batch
+// execution on a logical model route, using dynamic provider capacity even
+// when online admission is unbounded.
+func (r *Runner) BatchCapacity(logical string) int {
+	if r.plan.Models == nil {
+		return 0
+	}
+	entry, ok := r.plan.Models[logical]
+	if !ok {
+		return 0
+	}
+	cap := r.dynamicRouteCapacity(entry)
+	adm := entry.Admission
+	if adm.MaxInFlight > 0 {
+		if adm.Dynamic {
+			cap = min(cap, adm.MaxInFlight)
+		} else {
+			cap = adm.MaxInFlight
+		}
+	}
+	if adm.ReserveInteractive > 0 && cap > adm.ReserveInteractive {
+		cap -= adm.ReserveInteractive
+	}
+	return max(cap, 1)
+}
+
 // Run executes the bounded non-streaming route graph and returns the winner
 // body.
 func (r *Runner) Run(ctx context.Context, logical string, request model.ExecuteRequest) ([]byte, *model.CallError) {

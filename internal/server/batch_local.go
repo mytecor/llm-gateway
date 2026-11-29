@@ -25,7 +25,6 @@ import (
 )
 
 const (
-	localBatchSlots    = 3
 	localBatchAttempts = 5
 	localBatchWindow   = 24 * time.Hour
 )
@@ -287,10 +286,6 @@ func (q *localBatchQueue) dispatch(ctx context.Context) {
 	for _, job := range q.active {
 		window := job.Accepted.Add(localBatchWindow)
 		logical := job.Record.Model
-		limit := localBatchSlots
-		if capacity := q.server.runner.RouteCapacity(logical); capacity > 0 {
-			limit = min(limit, capacity)
-		}
 		_, routeExists := q.server.config.Models[logical]
 		for i := range job.rows {
 			row := &job.rows[i]
@@ -306,27 +301,47 @@ func (q *localBatchQueue) dispatch(ctx context.Context) {
 			case !routeExists:
 				exhausted = "model_unavailable"
 			}
-			if exhausted != "" {
-				progress := localRowFailure(row, 504, exhausted, true)
-				if err := q.persist(job, i, progress); err != nil {
-					q.server.logger.Error("batch state write failed", "model", logical)
-				} else {
-					q.observe(job)
-				}
+			if exhausted == "" {
 				continue
 			}
-			if q.inFlight[logical] >= limit || now.Before(row.due) {
-				continue
-			}
-			progress := localBatchProgress{Attempts: row.attempts + 1}
+			progress := localRowFailure(row, 504, exhausted, true)
 			if err := q.persist(job, i, progress); err != nil {
 				q.server.logger.Error("batch state write failed", "model", logical)
+			} else {
+				q.observe(job)
+			}
+		}
+	}
+
+	cursors := make([]int, len(q.active))
+	for {
+		startedAny := false
+		for j, job := range q.active {
+			logical := job.Record.Model
+			limit := q.server.runner.BatchCapacity(logical)
+			if limit <= 0 || q.inFlight[logical] >= limit {
+				continue
+			}
+			for cursors[j] < len(job.rows) {
+				i := cursors[j]
+				cursors[j]++
+				row := &job.rows[i]
+				if row.status != 0 || row.running || now.Before(row.due) {
+					continue
+				}
+				progress := localBatchProgress{Attempts: row.attempts + 1}
+				if err := q.persist(job, i, progress); err != nil {
+					q.server.logger.Error("batch state write failed", "model", logical)
+					break
+				}
+				row.running = true
+				q.inFlight[logical]++
+				q.wg.Go(func() { q.execute(ctx, job, i) })
+				startedAny = true
 				break
 			}
-			row.running = true
-			q.inFlight[logical]++
-			q.wg.Go(func() { q.execute(ctx, job, i) })
-			// Revisit this batch on the next pass so multiple batches share slots.
+		}
+		if !startedAny {
 			break
 		}
 	}
