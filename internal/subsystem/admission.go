@@ -41,6 +41,14 @@ func NewAdmissionController(metrics *telemetry.Metrics, now func() time.Time) *A
 }
 
 func (ac *AdmissionController) Admit(ctx context.Context, route string, policy policy.AdmissionConfig, deadline time.Time) (func(), *model.CallError) {
+	return ac.admit(ctx, route, policy, deadline, true)
+}
+
+func (ac *AdmissionController) TryAdmit(ctx context.Context, route string, policy policy.AdmissionConfig) (func(), *model.CallError) {
+	return ac.admit(ctx, route, policy, time.Time{}, false)
+}
+
+func (ac *AdmissionController) admit(ctx context.Context, route string, policy policy.AdmissionConfig, deadline time.Time, wait bool) (func(), *model.CallError) {
 	if policy.MaxInFlight <= 0 {
 		return func() {}, nil
 	}
@@ -63,6 +71,13 @@ func (ac *AdmissionController) Admit(ctx context.Context, route string, policy p
 		}
 		ac.mu.Unlock()
 		return ac.makeReleaser(route), nil
+	}
+
+	if !wait {
+		ac.mu.Unlock()
+		return nil, &model.CallError{
+			Code: "batch_wait_for_slot", Class: model.ErrorRateLimit, Status: http.StatusTooManyRequests,
+		}
 	}
 
 	// Queue check

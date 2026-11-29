@@ -51,6 +51,13 @@ func (c *CompiledConfig) validateBatch() error {
 		return errors.New("batch.model must name a batch route")
 	}
 	for logical, bat := range b.Routes {
+		if bat.Backend == "gateway" {
+			route := c.Models[logical]
+			if route == nil || route.Stateful || bat.Provider != "" || bat.Native != "" || len(bat.ImageProviders) != 0 || bat.ReasoningEffort != "" {
+				return errors.New("gateway batch requires a stateless logical model without native provider settings")
+			}
+			continue
+		}
 		p, ok := c.Providers[bat.Provider]
 		if !ok || !p.Capabilities().Batch || !batchNative.MatchString(bat.Native) {
 			return errors.New("batch route needs a batch-capable provider and a valid model")
@@ -61,7 +68,8 @@ func (c *CompiledConfig) validateBatch() error {
 				return errors.New("Vertex batch requires the configured Vertex storage provider and a publisher model ID")
 			}
 		case "openrouter":
-			if p.Config["base_provider"] != "openai" || !strings.Contains(bat.Native, "/") {
+			endpoint, _ := p.Config["inference_url"].(string)
+			if p.Config["base_provider"] != "openai" || strings.TrimRight(endpoint, "/") != "https://openrouter.ai/api/v1" || !strings.Contains(bat.Native, "/") {
 				return errors.New("OpenRouter batch requires its HTTP provider and an author/model ID")
 			}
 			switch bat.ReasoningEffort {

@@ -96,6 +96,7 @@ func Run(arguments []string) error {
 	if err := handler.EnableBatch(executors); err != nil {
 		return fmt.Errorf("batch startup: %w", err)
 	}
+	defer handler.StartBatchWorker(ctx)()
 	httpServer := &http.Server{
 		Addr:              net.JoinHostPort(compiled.Raw.Host, strconv.Itoa(compiled.Raw.Port)),
 		Handler:           handler,

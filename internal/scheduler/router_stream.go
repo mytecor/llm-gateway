@@ -42,7 +42,7 @@ func (r *Runner) selectAdmittedStream(ctx context.Context, logical string, reque
 	if request.StreamIdleTimeout <= 0 {
 		request.StreamIdleTimeout = r.StreamIdleTimeout(logical)
 	}
-	release, admitErr := r.admit(ctx, logical, runtime)
+	release, admitErr := r.admit(ctx, logical, runtime, false)
 	if admitErr != nil {
 		return nil, admitErr
 	}

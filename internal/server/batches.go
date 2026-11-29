@@ -32,6 +32,7 @@ var (
 const batchInputFile = "requests.jsonl"
 
 type batchServer struct {
+	local     *localBatchQueue
 	settings  config.BatchConfig
 	executor  model.Executor
 	transfers chan struct{}
@@ -68,6 +69,16 @@ func (s *Server) EnableBatch(executor model.Executor) error {
 	if !state.IsDir() || state.Mode().Perm()&0o077 != 0 {
 		return errors.New("batch state directory must be private")
 	}
+	for _, route := range b.settings.Routes {
+		if route.Backend == "gateway" {
+			s.localBatch = newLocalBatchQueue(b.settings.StateDir, s)
+			if err := s.localBatch.restore(); err != nil {
+				return err
+			}
+			b.local = s.localBatch
+			break
+		}
+	}
 	mount := func(pattern string, next func(*batchServer, http.ResponseWriter, *http.Request)) {
 		s.mux.HandleFunc(pattern, s.auth(func(w http.ResponseWriter, r *http.Request) {
 			id := telemetry.ClientKeyFrom(r.Context())
@@ -101,6 +112,9 @@ func (b *batchServer) newRecord(id, logical string) (batchRecord, bool) {
 		logical = b.settings.Model
 	}
 	route, ok := b.settings.Routes[logical]
+	if route.Backend == "gateway" {
+		return batchRecord{Model: logical, Backend: route.Backend}, ok
+	}
 	return batchRecord{Bucket: b.settings.Bucket, Prefix: b.settings.Prefix + "/" + b.jobKey(id),
 		Model: logical, Native: route.Native, Provider: route.Provider, Backend: route.Backend,
 		StorageProvider: b.settings.StorageProvider, ImageProviders: route.ImageProviders,
@@ -131,6 +145,13 @@ func (b *batchServer) jobKey(id string) string {
 func (b *batchServer) readRecord(id string) (batchRecord, error) {
 	var record batchRecord
 	body, err := os.ReadFile(b.recordPath(id))
+	if errors.Is(err, os.ErrNotExist) && b.local != nil {
+		var job localBatchJob
+		if err := readLocalJSON(b.local.jobPath(b.jobKey(id)), &job); err != nil {
+			return record, err
+		}
+		return job.Record, nil
+	}
 	if err != nil {
 		return record, err
 	}
@@ -174,6 +195,9 @@ func marshalBatch(value any) []byte {
 }
 
 func (b *batchServer) call(ctx context.Context, record batchRecord, operation batchproto.Command) (batchproto.Result, *model.CallError) {
+	if record.Backend == "gateway" {
+		return batchproto.Result{}, &model.CallError{Status: 400, Code: "batch_requires_chat_input", Class: model.ErrorInvalid}
+	}
 	operation.Bucket, operation.Prefix = record.Bucket, record.Prefix
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Minute)
 	defer cancel()
@@ -254,6 +278,10 @@ func (b *batchServer) upload(w http.ResponseWriter, r *http.Request) {
 	}
 	if !ok {
 		writeAPIError(w, 400, "unknown_batch_model")
+		return
+	}
+	if record.Backend == "gateway" {
+		writeAPIError(w, 400, "batch_requires_chat_input")
 		return
 	}
 	if native := r.URL.Query().Get("native_model"); native != "" && native != record.Native {
@@ -406,6 +434,19 @@ func (b *batchServer) submit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	record.Metadata = input.Metadata
+	if record.Backend == "gateway" {
+		if input.FileID == "" {
+			writeAPIError(w, 400, "batch_input_file_required")
+			return
+		}
+		result, err := b.local.submit(b, id, record)
+		if err != nil {
+			batchReadError(w, err)
+			return
+		}
+		b.writeBatchStatus(w, http.StatusAccepted, id, record, result)
+		return
+	}
 	submit := batchproto.Command{Operation: batchproto.Submit, Name: "gateway-" + b.jobKey(id)}
 	if record.Backend == "openrouter" {
 		inputFile := b.inputPath(id, record.Model)
@@ -507,6 +548,15 @@ func (b *batchServer) status(w http.ResponseWriter, r *http.Request) {
 		batchReadError(w, err)
 		return
 	}
+	if record.Backend == "gateway" {
+		result, err := b.local.status(b.jobKey(id))
+		if err != nil {
+			batchReadError(w, err)
+			return
+		}
+		b.writeBatchStatus(w, http.StatusOK, id, record, result)
+		return
+	}
 	command := batchproto.Command{Operation: batchproto.Status, Job: record.Job}
 	if record.Job == "" {
 		if record.Backend == "openrouter" {
@@ -546,6 +596,10 @@ func (b *batchServer) serveResults(w http.ResponseWriter, r *http.Request, id st
 	record, err := b.readRecord(id)
 	if err != nil {
 		batchReadError(w, err)
+		return
+	}
+	if record.Backend == "gateway" {
+		b.local.results(w, b.jobKey(id))
 		return
 	}
 	if record.Job == "" {
@@ -702,7 +756,21 @@ func publicBatchHTTPS(raw string) bool {
 }
 
 func installBatchInput(src, dst string) error {
-	err := os.Link(src, dst)
+	file, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	if err = errors.Join(file.Sync(), file.Close()); err != nil {
+		return err
+	}
+	err = os.Link(src, dst)
+	if err == nil {
+		dir, err := os.Open(filepath.Dir(dst))
+		if err != nil {
+			return err
+		}
+		return errors.Join(dir.Sync(), dir.Close())
+	}
 	if !errors.Is(err, os.ErrExist) {
 		return err
 	}

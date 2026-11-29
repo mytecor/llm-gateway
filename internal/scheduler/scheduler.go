@@ -811,6 +811,13 @@ func (sc *schedule) drainPrefailed(failures *failureAggregate, retryable func(mo
 // of the route execution. No retry/fallback scheduling lives here: those are
 // explicit transitions owned by the caller (see executeRoute).
 func (r *Runner) raceRoute(ctx context.Context, logical string, route *policy.CompiledRoute, request model.ExecuteRequest, streamMode bool, runtime *routeRuntime) *routeOutcome {
+	if request.Serial {
+		serial := *route
+		serial.RaceCount = 1
+		serial.Hedge = policy.HedgeConfig{}
+		serial.HedgeTarget = nil
+		route = &serial
+	}
 	for {
 		capacityChanged := r.capacity.Changed()
 		outcome := r.raceRouteOnce(ctx, logical, route, request, streamMode, runtime)

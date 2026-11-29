@@ -26,6 +26,7 @@ import (
 const maxRequestBody = 16 << 20
 
 type Server struct {
+	localBatch      *localBatchQueue
 	config          *config.CompiledConfig
 	catalog         *subsystem.Catalog
 	runner          *scheduler.Runner
@@ -261,7 +262,8 @@ func (s *Server) inference(writer http.ResponseWriter, request *http.Request, ki
 		}
 		writer.Header().Set("X-Session-ID", call.Conversation)
 	}
-	executeRequest := model.ExecuteRequest{Kind: kind, Body: body, Call: call}
+	serial, _ := request.Context().Value(localBatchContext{}).(bool)
+	executeRequest := model.ExecuteRequest{Kind: kind, Body: body, Call: call, Serial: serial}
 	if kind == model.RequestChat {
 		contract, callErr := structured.Parse(body)
 		if callErr != nil {

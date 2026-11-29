@@ -104,7 +104,7 @@ func (b *batchServer) openAIUpload(w http.ResponseWriter, r *http.Request) {
 	if workspace.Model != "" && !b.claimWorkspaceInput(w, id, digest.Sum(nil)) {
 		return
 	}
-	if record.Backend == "openrouter" {
+	if record.Backend == "openrouter" || record.Backend == "gateway" {
 		if err := installBatchInput(file.Name(), b.inputPath(id, record.Model)); err != nil {
 			writeAPIError(w, 500, "batch_state_unavailable")
 			return
@@ -180,6 +180,17 @@ func (b *batchServer) convertOpenAIInput(id string, input io.Reader, output io.W
 		}
 		if row.Body.Model != file.Model {
 			return record, errors.New("batch contains more than one model")
+		}
+		if record.Backend == "gateway" {
+			if err := row.validateLocal(); err != nil {
+				return record, err
+			}
+			if _, err := buffered.Write(append(scan.Bytes(), '\n')); err != nil {
+				return record, err
+			}
+			seen[row.ID] = true
+			file.IDs = append(file.IDs, row.ID)
+			continue
 		}
 		native, err := row.native(len(file.IDs)+1, workspace)
 		if err != nil {

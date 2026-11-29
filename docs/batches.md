@@ -1,8 +1,9 @@
 # Batch API
 
 An opt-in batch route uses named client API keys and a logical model alias.
-A local batch ID identifies one upstream job. Batch submission runs outside
-the online scheduler's racing, fallback and retry policies.
+A batch route selects its execution backend explicitly. Vertex and OpenRouter
+send a native batch to the configured provider. The gateway backend executes
+individual text Chat requests through a stateless logical route.
 
 ```json
 {
@@ -10,6 +11,7 @@ the online scheduler's racing, fallback and retry policies.
     "clients": ["apartments-worker"],
     "model": "smart",
     "routes": {
+      "standard": {"backend": "gateway"},
       "smart": {"provider": "vertex", "native": "gemini-3.8-flash", "backend": "vertex"},
       "deepseek": {
         "provider": "openrouter",
@@ -26,7 +28,14 @@ the online scheduler's racing, fallback and retry policies.
 }
 ```
 
-The named provider and native model must be a target of the corresponding
+A gateway batch uses the logical model's provider pool and validates strict
+JSON outputs through the Chat path. A shared dispatcher runs up to three rows
+per route at background priority with serial provider attempts. The state
+directory stores accepted requests, retry progress and results. Rows can
+retry up to five attempts in a 24-hour window, including across restarts.
+Keep this directory private and persistent.
+
+For a native batch, the named provider and native model must be a target of the corresponding
 logical model route. An OpenRouter HTTP provider uses
 `https://openrouter.ai/api/v1` and its own provider credential. Vertex Batch
 uses an existing private GCS bucket, its configured provider credential, and

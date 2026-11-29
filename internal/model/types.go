@@ -113,6 +113,8 @@ type ExecuteRequest struct {
 	Kind              RequestKind
 	Body              []byte
 	AttemptTimeout    time.Duration
+	// Serial disables parallel provider races and latency hedges for a batch row.
+	Serial            bool
 	SingleAttempt     bool
 	StreamIdleTimeout time.Duration
 	// Exchange keeps a stateful conversation locked across private generations.

@@ -275,7 +275,7 @@ func (r *Runner) Close() error {
 	return nil
 }
 
-func (r *Runner) admit(ctx context.Context, logical string, runtime *routeRuntime) (func(), *model.CallError) {
+func (r *Runner) admit(ctx context.Context, logical string, runtime *routeRuntime, try bool) (func(), *model.CallError) {
 	if r.admission == nil || r.plan.Models == nil {
 		return func() {}, nil
 	}
@@ -294,6 +294,9 @@ func (r *Runner) admit(ctx context.Context, logical string, runtime *routeRuntim
 	deadline := time.Time{}
 	if runtime != nil {
 		deadline = runtime.deadline
+	}
+	if try {
+		return r.admission.TryAdmit(ctx, entry.Name, adm)
 	}
 	return r.admission.Admit(ctx, entry.Name, adm, deadline)
 }
@@ -392,7 +395,7 @@ func (r *Runner) runGeneration(ctx context.Context, logical string, request mode
 		return nil, noCompatibleProvider()
 	}
 	runtime := newRouteRuntimeWithExclude(entry, budget, exclude)
-	release, admitErr := r.admit(ctx, logical, runtime)
+	release, admitErr := r.admit(ctx, logical, runtime, request.Serial && runtime.budget.calls == 0)
 	if admitErr != nil {
 		return nil, admitErr
 	}
