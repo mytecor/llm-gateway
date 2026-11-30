@@ -52,6 +52,8 @@ type batchRecord struct {
 	ImageProviders  []string          `json:"image_providers,omitempty"`
 	ReasoningEffort string            `json:"reasoning_effort,omitempty"`
 	Job             string            `json:"job,omitempty"`
+	RecoveryKey     string            `json:"recovery_key,omitempty"`
+	SubmittedAt     int64             `json:"submitted_at,omitempty"`
 	Metadata        map[string]string `json:"metadata,omitempty"`
 	Inline          *openAIInputFile  `json:"inline,omitempty"`
 }
@@ -481,7 +483,7 @@ func (b *batchServer) submit(w http.ResponseWriter, r *http.Request) {
 		}
 		prepared.Close()
 		defer os.Remove(prepared.Name())
-		if callErr := b.prepareOpenRouter(r.Context(), record, inputFile, prepared.Name()); callErr != nil {
+		if callErr := b.prepareOpenRouter(r.Context(), &record, inputFile, prepared.Name()); callErr != nil {
 			batchCallError(w, callErr)
 			return
 		}
@@ -490,16 +492,30 @@ func (b *batchServer) submit(w http.ResponseWriter, r *http.Request) {
 	b.submitNative(w, r, id, record, submit)
 }
 
-func (b *batchServer) prepareOpenRouter(ctx context.Context, record batchRecord, input, output string) *model.CallError {
-	if record.StorageProvider != "" {
-		record.Provider = record.StorageProvider
+func (b *batchServer) prepareOpenRouter(ctx context.Context, record *batchRecord, input, output string) *model.CallError {
+	key, err := newBatchID()
+	if err != nil {
+		return &model.CallError{Status: 500, Code: "batch_state_unavailable"}
 	}
-	_, err := b.call(ctx, record, batchproto.Command{Operation: batchproto.Prepare, Input: input,
-		File: output, Model: record.Native, ImageProviders: record.ImageProviders, ReasoningEffort: record.ReasoningEffort})
-	return err
+	record.RecoveryKey = key
+	prepare := *record
+	if prepare.StorageProvider != "" {
+		prepare.Provider = prepare.StorageProvider
+	}
+	_, callErr := b.call(ctx, prepare, batchproto.Command{Operation: batchproto.Prepare, Input: input,
+		File: output, Model: prepare.Native, ImageProviders: prepare.ImageProviders, ReasoningEffort: prepare.ReasoningEffort,
+		RecoveryKey: key})
+	return callErr
 }
 
 func (b *batchServer) submitNative(w http.ResponseWriter, r *http.Request, id string, record batchRecord, submit batchproto.Command) {
+	ctx := r.Context()
+	if record.Backend == "openrouter" {
+		record.SubmittedAt = time.Now().Unix()
+		// A client timeout must not discard the provider ID. call applies its
+		// own deadline to the already reserved submission.
+		ctx = context.WithoutCancel(ctx)
+	}
 	if err := b.saveRecord(id, record, true); errors.Is(err, os.ErrExist) {
 		if previous, readErr := b.readRecord(id); readErr != nil || previous.Model != record.Model || previous.Native != record.Native ||
 			(previous.Inline == nil) != (record.Inline == nil) {
@@ -513,7 +529,7 @@ func (b *batchServer) submitNative(w http.ResponseWriter, r *http.Request, id st
 		writeAPIError(w, 500, "batch_state_unavailable")
 		return
 	}
-	result, callErr := b.call(r.Context(), record, submit)
+	result, callErr := b.call(ctx, record, submit)
 	if callErr != nil {
 		// A definitive rejection permits retry. Keep ambiguous submissions reserved
 		// to avoid a second paid create.
@@ -604,10 +620,13 @@ func (b *batchServer) status(w http.ResponseWriter, r *http.Request) {
 	command := batchproto.Command{Operation: batchproto.Status, Job: record.Job}
 	if record.Job == "" {
 		if record.Backend == "openrouter" {
-			b.writeBatchStatus(w, r, http.StatusOK, id, record, batchproto.Result{})
-			return
+			if record.RecoveryKey == "" || record.SubmittedAt == 0 {
+				b.writeBatchStatus(w, r, http.StatusOK, id, record, batchproto.Result{})
+				return
+			}
 		}
-		command = batchproto.Command{Operation: batchproto.Find, Name: "gateway-" + b.jobKey(id)}
+		command = batchproto.Command{Operation: batchproto.Find, Name: "gateway-" + b.jobKey(id),
+			RecoveryKey: record.RecoveryKey, SubmittedAt: record.SubmittedAt}
 	}
 	result, callErr := b.call(r.Context(), record, command)
 	if callErr != nil {
@@ -615,10 +634,24 @@ func (b *batchServer) status(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if record.Job == "" && result.Job != "" {
+		if record.Backend == "openrouter" {
+			latest, readErr := b.readRecord(id)
+			if readErr != nil {
+				batchReadError(w, readErr)
+				return
+			}
+			if latest.RecoveryKey != record.RecoveryKey || (latest.Job != "" && latest.Job != result.Job) {
+				writeAPIError(w, 409, "batch_submission_changed")
+				return
+			}
+		}
 		record.Job = result.Job
 		if err = b.saveRecord(id, record, false); err != nil {
 			writeAPIError(w, 500, "batch_state_unavailable")
 			return
+		}
+		if record.Backend == "openrouter" && record.Inline == nil {
+			_ = os.Remove(b.inputPath(id, record.Model))
 		}
 	}
 	b.writeBatchStatus(w, r, http.StatusOK, id, record, result)
@@ -683,7 +716,7 @@ func (b *batchServer) downloadBatch(ctx context.Context, record batchRecord) (*o
 	if err != nil {
 		return nil, &model.CallError{Status: 500, Code: "batch_spool_unavailable"}
 	}
-	if _, callErr := b.call(ctx, record, batchproto.Command{Operation: batchproto.Download, Job: record.Job, File: file.Name()}); callErr != nil {
+	if _, callErr := b.call(ctx, record, batchproto.Command{Operation: batchproto.Download, Job: record.Job, File: file.Name(), RecoveryKey: record.RecoveryKey}); callErr != nil {
 		file.Close()
 		os.Remove(file.Name())
 		return nil, callErr

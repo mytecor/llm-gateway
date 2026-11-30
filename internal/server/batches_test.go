@@ -28,6 +28,9 @@ type batchTestExecutor struct {
 	prepared    string
 	prepareWith string
 	rejectOnce  bool
+	lostSubmit  bool
+	searches    int
+	recoveryKey string
 }
 
 func (e *batchTestExecutor) Do(_ context.Context, target model.Target, req model.ExecuteRequest) ([]byte, *model.CallError) {
@@ -46,6 +49,9 @@ func (e *batchTestExecutor) Do(_ context.Context, target model.Target, req model
 		return []byte("{}"), nil
 	case batch.Submit:
 		e.submissions++
+		if e.lostSubmit {
+			return nil, &model.CallError{Status: 502, Code: "batch_upstream_unavailable"}
+		}
 		if e.rejectOnce {
 			e.rejectOnce = false
 			return nil, &model.CallError{Status: 429, Code: "batch_upstream_rejected"}
@@ -55,7 +61,17 @@ func (e *batchTestExecutor) Do(_ context.Context, target model.Target, req model
 		}
 		// Simulate a Vertex job being accepted before its response was lost.
 		return nil, &model.CallError{Status: 502, Code: "batch_upstream_unavailable"}
-	case batch.Find, batch.Status:
+	case batch.Find:
+		if e.lostSubmit {
+			e.searches++
+			if cmd.RecoveryKey == "" || cmd.RecoveryKey != e.recoveryKey || cmd.SubmittedAt <= 0 {
+				return nil, &model.CallError{Status: 500}
+			}
+			if e.searches == 1 {
+				return []byte("{}"), nil
+			}
+		}
+	case batch.Status:
 	case batch.Prepare:
 		body, err := os.ReadFile(cmd.Input)
 		if err != nil || !strings.Contains(string(body), "Batch item 1") {
@@ -63,6 +79,7 @@ func (e *batchTestExecutor) Do(_ context.Context, target model.Target, req model
 		}
 		e.prepared = string(body)
 		e.prepareWith = target.Provider
+		e.recoveryKey = cmd.RecoveryKey
 	case batch.Download:
 		data := "{\"status\":\"\"}\n"
 		if e.openRouter {
@@ -80,6 +97,47 @@ func (e *batchTestExecutor) Do(_ context.Context, target model.Target, req model
 		return nil, &model.CallError{Status: 500}
 	}
 	return marshalBatch(result), nil
+}
+
+func TestOpenRouterBatchRecoversLostSubmitResponseAfterRestart(t *testing.T) {
+	exec := &batchTestExecutor{openRouter: true, lostSubmit: true}
+	cfg := &config.CompiledConfig{Raw: config.Config{Batch: &config.BatchConfig{
+		Client: "worker", Model: "smart", Prefix: "batch", StateDir: filepath.Join(t.TempDir(), "state"),
+		Routes: map[string]config.BatchRoute{"smart": {Provider: "or", Native: "deepseek/model", Backend: "openrouter"}},
+	}}, ClientKeys: map[string]string{"worker": "token"}}
+	start := func() *Server {
+		s := &Server{config: cfg, mux: http.NewServeMux()}
+		if err := s.EnableBatch(exec); err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+	srv := start()
+	const id = "0123456789abcdef0123456789abcdef"
+	const input = `{"endpoint":"/v1/chat/completions","model":"smart","requests":[{"custom_id":"original","body":{"messages":[{"role":"user","content":"hello"}]}}]}`
+	request := func(method, path, body string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest(method, path, strings.NewReader(body))
+		r.Header.Set("Authorization", "Bearer token")
+		r.Header.Set("Idempotency-Key", id)
+		w := httptest.NewRecorder()
+		srv.ServeHTTP(w, r)
+		return w
+	}
+	if w := request(http.MethodPost, "/v1/batches", input); w.Code != http.StatusBadGateway {
+		t.Fatalf("expected lost create response, got %d, %s", w.Code, w.Body)
+	}
+	srv = start()
+	path := "/v1/batches/" + id + "?include_results=false"
+	if w := request(http.MethodGet, path, ""); w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"status":"validating"`) {
+		t.Fatalf("pending recovery returned %d, %s", w.Code, w.Body)
+	}
+	if w := request(http.MethodPost, "/v1/batches", input); w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"status":"completed"`) {
+		t.Fatalf("recovered submission returned %d, %s", w.Code, w.Body)
+	}
+	srv = start()
+	if w := request(http.MethodGet, path, ""); w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"status":"completed"`) || exec.searches != 2 || exec.submissions != 1 {
+		t.Fatalf("persisted recovery returned %d, %s (%d searches, %d creates)", w.Code, w.Body, exec.searches, exec.submissions)
+	}
 }
 
 func TestInlinePhotoBatchUsesCallerURLAndKeepsIdentity(t *testing.T) {

@@ -94,6 +94,13 @@ value and reuse it for the same job. Once a job is accepted or its upstream
 submission is ambiguous, a replay returns its status. A definitive upstream
 rejection permits a fresh attempt with refreshed signed URLs.
 
+For new OpenRouter submissions the gateway saves a unique marker before
+sending the batch and includes it in each upstream `custom_id`. If the
+submission response is lost, status polling searches batches created near
+the submission and confirms the matching marker in their results. Recovery
+uses only read requests and preserves the caller's `custom_id` values. A
+candidate without identifiable results leaves the original submission reserved.
+
 ## Private photos in Chat Completions batches
 
 1. Send `{"model":"smart"}` to `POST /v1/batches/prepare`. Keep the returned `id`.
@@ -127,5 +134,5 @@ Uploads are private and immutable per job. A repeated submission checks the
 existing record. An ambiguous Vertex response is recovered by the persisted
 job name. When OpenRouter's response is lost before its ID arrives, the
 record stays in `SUBMITTING` and prevents another paid create. Inspect the
-OpenRouter workspace before attempting a new job. Known job IDs survive
-gateway restarts.
+OpenRouter workspace for reservations created before recovery markers were
+introduced. Known job IDs survive gateway restarts.

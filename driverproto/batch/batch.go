@@ -19,6 +19,8 @@ type Command struct {
 	File            string   `json:"file,omitempty"`
 	Name            string   `json:"name,omitempty"`
 	Job             string   `json:"job,omitempty"`
+	RecoveryKey     string   `json:"recovery_key,omitempty"`
+	SubmittedAt     int64    `json:"submitted_at,omitempty"`
 	Input           string   `json:"input,omitempty"`
 	Model           string   `json:"model,omitempty"`
 	ImageProviders  []string `json:"image_providers,omitempty"`

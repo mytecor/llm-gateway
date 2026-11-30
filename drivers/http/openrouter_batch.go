@@ -121,6 +121,9 @@ type openRouterInputRow struct {
 }
 
 func prepareOpenRouterBatch(ctx context.Context, provider ProviderConfig, command batch.Command) *CallError {
+	if command.RecoveryKey != "" && !openRouterRecoveryKey.MatchString(command.RecoveryKey) {
+		return vertexBatchError(400, "invalid_batch_recovery_key")
+	}
 	in, err := os.Open(command.Input)
 	if err != nil {
 		return vertexBatchError(500, "batch_input_unavailable")
@@ -213,8 +216,12 @@ func prepareOpenRouterBatch(ctx context.Context, provider ProviderConfig, comman
 		if effort != "" {
 			body["reasoning"] = map[string]string{"effort": effort}
 		}
+		rowID := strconv.Itoa(line)
+		if command.RecoveryKey != "" {
+			rowID = command.RecoveryKey + "-" + rowID
+		}
 		if err := encoder.Encode(map[string]any{
-			"custom_id": strconv.Itoa(line),
+			"custom_id": rowID,
 			"body":      body,
 		}); err != nil {
 			return vertexBatchError(500, "batch_spool_write_failed")
@@ -232,7 +239,10 @@ func prepareOpenRouterBatch(ctx context.Context, provider ProviderConfig, comman
 	return nil
 }
 
-var routerBatchID = regexp.MustCompile(`^batch[-_][a-zA-Z0-9_-]+$`)
+var (
+	routerBatchID         = regexp.MustCompile(`^batch[-_][a-zA-Z0-9_-]+$`)
+	openRouterRecoveryKey = regexp.MustCompile(`^[a-f0-9]{32}$`)
+)
 
 func runOpenRouterBatch(ctx context.Context, provider ProviderConfig, command batch.Command) (batch.Result, *CallError) {
 	if provider.APIKey == "" {
@@ -241,6 +251,10 @@ func runOpenRouterBatch(ctx context.Context, provider ProviderConfig, command ba
 	client := oauth2.NewClient(ctx, oauth2.StaticTokenSource(&oauth2.Token{AccessToken: provider.APIKey}))
 	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	c := vertexBatchClient{client: client}
+	return executeOpenRouterBatch(ctx, &c, openRouterBatchURL, command)
+}
+
+func executeOpenRouterBatch(ctx context.Context, c *vertexBatchClient, endpoint string, command batch.Command) (batch.Result, *CallError) {
 	switch command.Operation {
 	case batch.Submit:
 		file, err := os.Open(command.File)
@@ -252,27 +266,29 @@ func runOpenRouterBatch(ctx context.Context, provider ProviderConfig, command ba
 		if err != nil {
 			return batch.Result{}, vertexBatchError(500, "batch_input_unavailable")
 		}
-		resp, callErr := c.request(ctx, http.MethodPost, openRouterBatchURL, "application/json", file, info.Size())
+		resp, callErr := c.request(ctx, http.MethodPost, endpoint, "application/json", file, info.Size())
 		if callErr != nil {
 			return batch.Result{}, callErr
 		}
 		defer resp.Body.Close()
-		result, _, err := readOpenRouterBatch(resp.Body, nil)
+		result, _, err := readOpenRouterBatch(resp.Body, nil, "")
 		if err != nil || !routerBatchID.MatchString(result.Job) {
 			return batch.Result{}, vertexBatchError(502, "batch_job_name_missing")
 		}
 		return result, nil
+	case batch.Find:
+		return findOpenRouterBatch(ctx, c, endpoint, command)
 	case batch.Status, batch.Download:
 		if !routerBatchID.MatchString(command.Job) {
 			return batch.Result{}, vertexBatchError(400, "invalid_batch_job")
 		}
-		resp, callErr := c.request(ctx, http.MethodGet, openRouterBatchURL+"/"+command.Job, "", nil, 0)
+		resp, callErr := c.request(ctx, http.MethodGet, endpoint+"/"+command.Job, "", nil, 0)
 		if callErr != nil {
 			return batch.Result{}, callErr
 		}
 		defer resp.Body.Close()
 		if command.Operation == batch.Status {
-			result, _, err := readOpenRouterBatch(resp.Body, nil)
+			result, _, err := readOpenRouterBatch(resp.Body, nil, "")
 			if err != nil {
 				return batch.Result{}, vertexBatchError(502, "invalid_batch_upstream_response")
 			}
@@ -282,7 +298,7 @@ func runOpenRouterBatch(ctx context.Context, provider ProviderConfig, command ba
 		if err != nil {
 			return batch.Result{}, vertexBatchError(500, "batch_spool_unavailable")
 		}
-		result, rows, err := readOpenRouterBatch(resp.Body, file)
+		result, rows, err := readOpenRouterBatch(resp.Body, file, command.RecoveryKey)
 		err = errors.Join(err, file.Close())
 		if err != nil {
 			return batch.Result{}, vertexBatchError(502, "batch_result_download_failed")
@@ -318,7 +334,7 @@ func openRouterJobState(status string) string {
 	}
 }
 
-func readOpenRouterBatch(in io.Reader, dst io.Writer) (out batch.Result, rows int, err error) {
+func readOpenRouterBatch(in io.Reader, dst io.Writer, recoveryKey string) (out batch.Result, rows int, err error) {
 	d := json.NewDecoder(io.LimitReader(in, 2_000_000_001))
 	if token, err := d.Token(); err != nil || token != json.Delim('{') {
 		return out, 0, errors.New("invalid OpenRouter batch response")
@@ -361,6 +377,12 @@ func readOpenRouterBatch(in io.Reader, dst io.Writer) (out batch.Result, rows in
 						return out, rows, err
 					}
 					if dst != nil {
+						if recoveryKey != "" {
+							row, err = restoreOpenRouterRowID(row, recoveryKey)
+							if err != nil {
+								return out, rows, err
+							}
+						}
 						var compact bytes.Buffer
 						if err := json.Compact(&compact, row); err != nil {
 							return out, rows, err
@@ -389,6 +411,26 @@ func readOpenRouterBatch(in io.Reader, dst io.Writer) (out batch.Result, rows in
 		return out, rows, fmt.Errorf("OpenRouter batch response lacks job state")
 	}
 	return out, rows, nil
+}
+
+func openRouterRowOrdinal(id, recoveryKey string) (string, bool) {
+	ordinal, ok := strings.CutPrefix(id, recoveryKey+"-")
+	n, err := strconv.Atoi(ordinal)
+	return ordinal, ok && err == nil && n > 0 && strconv.Itoa(n) == ordinal
+}
+
+func restoreOpenRouterRowID(row json.RawMessage, recoveryKey string) (json.RawMessage, error) {
+	var fields map[string]json.RawMessage
+	var id string
+	if json.Unmarshal(row, &fields) != nil || json.Unmarshal(fields["custom_id"], &id) != nil {
+		return nil, errors.New("invalid OpenRouter batch row ID")
+	}
+	ordinal, ok := openRouterRowOrdinal(id, recoveryKey)
+	if !ok {
+		return nil, errors.New("OpenRouter row does not match the submitted batch")
+	}
+	fields["custom_id"] = json.RawMessage(strconv.Quote(ordinal))
+	return json.Marshal(fields)
 }
 
 func extractOpenRouterBatchError(raw json.RawMessage) string {

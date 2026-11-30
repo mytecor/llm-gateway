@@ -65,7 +65,7 @@ func (b *batchServer) submitInline(w http.ResponseWriter, r *http.Request, model
 	}
 	prepared.Close()
 	defer os.Remove(prepared.Name())
-	if err := b.prepareOpenRouter(r.Context(), record, input.Name(), prepared.Name()); err != nil {
+	if err := b.prepareOpenRouter(r.Context(), &record, input.Name(), prepared.Name()); err != nil {
 		batchCallError(w, err)
 		return
 	}

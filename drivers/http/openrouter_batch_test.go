@@ -44,7 +44,7 @@ func TestOpenRouterBatchPreparationSignsOnlyManagedImage(t *testing.T) {
 	service, _ := json.Marshal(map[string]string{"client_email": email,
 		"private_key": string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der}))})
 	cmd := batch.Command{Bucket: "bucket", Prefix: "example", Input: requests, File: target, Model: "deepseek/model",
-		ImageProviders: []string{"together"}, ReasoningEffort: "low"}
+		ImageProviders: []string{"together"}, ReasoningEffort: "low", RecoveryKey: "0123456789abcdef0123456789abcdef"}
 	if err := prepareOpenRouterBatch(t.Context(), ProviderConfig{BaseProvider: "vertex", VertexAuthCredentials: string(service)}, cmd); err != nil {
 		t.Fatalf("prepare: %+v", err)
 	}
@@ -60,6 +60,7 @@ func TestOpenRouterBatchPreparationSignsOnlyManagedImage(t *testing.T) {
 			Only []string `json:"only"`
 		} `json:"provider"`
 		Requests []struct {
+			ID   string `json:"custom_id"`
 			Body struct {
 				Messages  []json.RawMessage `json:"messages"`
 				Reasoning struct {
@@ -74,6 +75,7 @@ func TestOpenRouterBatchPreparationSignsOnlyManagedImage(t *testing.T) {
 		} `json:"content"`
 	}
 	if json.Unmarshal(data, &batch) != nil || len(batch.Requests) != 1 ||
+		batch.Requests[0].ID != cmd.RecoveryKey+"-1" ||
 		len(batch.Provider.Only) != 1 || batch.Provider.Only[0] != "together" ||
 		len(batch.Requests[0].Body.Messages) != 2 || json.Unmarshal(batch.Requests[0].Body.Messages[1], &user) != nil ||
 		len(user.Content) != 2 || batch.Requests[0].Body.Reasoning.Effort != "low" {
@@ -107,7 +109,7 @@ func TestOpenRouterBatchResponseStream(t *testing.T) {
        "response":{"status_code":200}},
       {"custom_id":"1","error":{"code":400}}]}`
 	var lines bytes.Buffer
-	batch, rows, err := readOpenRouterBatch(strings.NewReader(input), &lines)
+	batch, rows, err := readOpenRouterBatch(strings.NewReader(input), &lines, "")
 	if err != nil || batch.State != "JOB_STATE_SUCCEEDED" || batch.Successful != "1" ||
 		batch.Failed != "1" || rows != 2 || strings.Count(lines.String(), "\n") != rows {
 		t.Fatalf("result %+v, rows %d, error %v", batch, rows, err)
@@ -116,7 +118,7 @@ func TestOpenRouterBatchResponseStream(t *testing.T) {
 
 func TestOpenRouterBatchHyphenIDAndNullResults(t *testing.T) {
 	input := `{"id":"batch-1795378140-Uibpm0S6dx6pLtOajyhP","status":"in_progress","request_counts":{"total":1860,"completed":0,"failed":0},"results":null}`
-	batch, rows, err := readOpenRouterBatch(strings.NewReader(input), nil)
+	batch, rows, err := readOpenRouterBatch(strings.NewReader(input), nil, "")
 	if err != nil || !routerBatchID.MatchString(batch.Job) || batch.State != "JOB_STATE_RUNNING" || rows != 0 {
 		t.Fatalf("result %+v, rows %d, error %v", batch, rows, err)
 	}
@@ -124,7 +126,7 @@ func TestOpenRouterBatchHyphenIDAndNullResults(t *testing.T) {
 
 func TestOpenRouterBatchFailedErrorAndProvider(t *testing.T) {
 	input := `{"id":"batch-1795528648-eMtp1COqS9YcYSvZ1EcR","status":"failed","provider":"Together","request_counts":{"total":79,"completed":0,"failed":0},"results":null,"error":{"message":"Failed to submit batch to provider."}}`
-	batch, rows, err := readOpenRouterBatch(strings.NewReader(input), nil)
+	batch, rows, err := readOpenRouterBatch(strings.NewReader(input), nil, "")
 	if err != nil || batch.State != "JOB_STATE_FAILED" || batch.Provider != "Together" ||
 		batch.Error != "Failed to submit batch to provider." || rows != 0 {
 		t.Fatalf("result %+v, rows %d, error %v", batch, rows, err)
