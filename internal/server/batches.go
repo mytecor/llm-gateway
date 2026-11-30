@@ -53,6 +53,7 @@ type batchRecord struct {
 	ReasoningEffort string            `json:"reasoning_effort,omitempty"`
 	Job             string            `json:"job,omitempty"`
 	Metadata        map[string]string `json:"metadata,omitempty"`
+	Inline          *openAIInputFile  `json:"inline,omitempty"`
 }
 
 // EnableBatch mounts the batch API only when the operator supplies its scope.
@@ -376,10 +377,23 @@ func (b *batchServer) submit(w http.ResponseWriter, r *http.Request) {
 		Endpoint string            `json:"endpoint"`
 		Window   string            `json:"completion_window"`
 		Metadata map[string]string `json:"metadata"`
+		Requests json.RawMessage   `json:"requests"`
 	}
-	d := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096))
+	d := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<20))
 	d.DisallowUnknownFields()
 	if d.Decode(&input) != nil || d.Decode(new(any)) != io.EOF {
+		writeAPIError(w, 400, "invalid_batch_submission")
+		return
+	}
+	if input.Requests != nil {
+		if input.ID != "" || input.Native != "" || input.FileID != "" || input.Window != "" || input.Endpoint != "/v1/chat/completions" || input.Model == "" {
+			writeAPIError(w, 400, "invalid_batch_submission")
+			return
+		}
+		b.submitInline(w, r, input.Model, input.Requests, input.Metadata)
+		return
+	}
+	if d.InputOffset() > 4096 {
 		writeAPIError(w, 400, "invalid_batch_submission")
 		return
 	}
@@ -415,7 +429,7 @@ func (b *batchServer) submit(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if previous, err := b.readRecord(id); err == nil {
-		if previous.Model != input.Model || (input.Native != "" && previous.Native != input.Native) {
+		if previous.Inline != nil || previous.Model != input.Model || (input.Native != "" && previous.Native != input.Native) {
 			writeAPIError(w, 409, "batch_model_already_selected")
 			return
 		}
@@ -446,7 +460,7 @@ func (b *batchServer) submit(w http.ResponseWriter, r *http.Request) {
 			batchReadError(w, err)
 			return
 		}
-		b.writeBatchStatus(w, http.StatusAccepted, id, record, result)
+		b.writeBatchStatus(w, r, http.StatusAccepted, id, record, result)
 		return
 	}
 	submit := batchproto.Command{Operation: batchproto.Submit, Name: "gateway-" + b.jobKey(id)}
@@ -467,22 +481,28 @@ func (b *batchServer) submit(w http.ResponseWriter, r *http.Request) {
 		}
 		prepared.Close()
 		defer os.Remove(prepared.Name())
-		prepare := record
-		if record.StorageProvider != "" {
-			prepare.Provider = record.StorageProvider
-		}
-		_, callErr := b.call(r.Context(), prepare, batchproto.Command{Operation: batchproto.Prepare, Input: inputFile,
-			File: prepared.Name(), Model: record.Native, ImageProviders: record.ImageProviders,
-			ReasoningEffort: record.ReasoningEffort})
-		if callErr != nil {
+		if callErr := b.prepareOpenRouter(r.Context(), record, inputFile, prepared.Name()); callErr != nil {
 			batchCallError(w, callErr)
 			return
 		}
 		submit.File = prepared.Name()
 	}
+	b.submitNative(w, r, id, record, submit)
+}
+
+func (b *batchServer) prepareOpenRouter(ctx context.Context, record batchRecord, input, output string) *model.CallError {
+	if record.StorageProvider != "" {
+		record.Provider = record.StorageProvider
+	}
+	_, err := b.call(ctx, record, batchproto.Command{Operation: batchproto.Prepare, Input: input,
+		File: output, Model: record.Native, ImageProviders: record.ImageProviders, ReasoningEffort: record.ReasoningEffort})
+	return err
+}
+
+func (b *batchServer) submitNative(w http.ResponseWriter, r *http.Request, id string, record batchRecord, submit batchproto.Command) {
 	if err := b.saveRecord(id, record, true); errors.Is(err, os.ErrExist) {
-		if previous, readErr := b.readRecord(id); readErr != nil || previous.Model != input.Model ||
-			(input.Native != "" && previous.Native != input.Native) {
+		if previous, readErr := b.readRecord(id); readErr != nil || previous.Model != record.Model || previous.Native != record.Native ||
+			(previous.Inline == nil) != (record.Inline == nil) {
 			writeAPIError(w, 409, "batch_model_already_selected")
 			return
 		}
@@ -495,8 +515,8 @@ func (b *batchServer) submit(w http.ResponseWriter, r *http.Request) {
 	}
 	result, callErr := b.call(r.Context(), record, submit)
 	if callErr != nil {
-		// A definitive Vertex rejection permits retry. An interrupted or ambiguous
-		// submission is reconciled by name, without another paid create call.
+		// A definitive rejection permits retry. Keep ambiguous submissions reserved
+		// to avoid a second paid create.
 		if callErr.Code == "batch_upstream_rejected" && (callErr.Status == 400 || callErr.Status == 401 ||
 			callErr.Status == 402 || callErr.Status == 403 || callErr.Status == 404 || callErr.Status == 429) {
 			if err := os.Remove(b.recordPath(id)); err != nil {
@@ -512,14 +532,20 @@ func (b *batchServer) submit(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, 500, "batch_state_unavailable")
 		return
 	}
-	if record.Backend == "openrouter" {
+	if record.Backend == "openrouter" && record.Inline == nil {
 		_ = os.Remove(b.inputPath(id, record.Model))
 	}
-	b.writeBatchStatus(w, http.StatusAccepted, id, record, result)
+	b.writeBatchStatus(w, r, http.StatusAccepted, id, record, result)
 }
 
-func (b *batchServer) writeBatchStatus(w http.ResponseWriter, status int, id string, record batchRecord, result batchproto.Result) {
-	file, fileErr := b.readOpenAIFile(id)
+func (b *batchServer) writeBatchStatus(w http.ResponseWriter, r *http.Request, status int, id string, record batchRecord, result batchproto.Result) {
+	var file openAIInputFile
+	var fileErr error
+	if record.Inline != nil {
+		file = *record.Inline
+	} else {
+		file, fileErr = b.readOpenAIFile(id)
+	}
 	if record.Backend != "gateway" {
 		var total any
 		var created int64
@@ -532,6 +558,13 @@ func (b *batchServer) writeBatchStatus(w http.ResponseWriter, status int, id str
 		reply := openAIBatchStatus(id, file, result)
 		if len(record.Metadata) != 0 {
 			reply["metadata"] = record.Metadata
+		}
+		if record.Inline != nil {
+			reply["model"], reply["results"] = record.Model, nil
+			if r.Method == http.MethodGet && r.URL.Query().Get("include_results") != "false" && reply["output_file_id"] != nil {
+				b.writeInlineResults(w, r, record, reply)
+				return
+			}
 		}
 		writeJSON(w, status, reply)
 		return
@@ -565,13 +598,13 @@ func (b *batchServer) status(w http.ResponseWriter, r *http.Request) {
 			batchReadError(w, err)
 			return
 		}
-		b.writeBatchStatus(w, http.StatusOK, id, record, result)
+		b.writeBatchStatus(w, r, http.StatusOK, id, record, result)
 		return
 	}
 	command := batchproto.Command{Operation: batchproto.Status, Job: record.Job}
 	if record.Job == "" {
 		if record.Backend == "openrouter" {
-			b.writeBatchStatus(w, http.StatusOK, id, record, batchproto.Result{})
+			b.writeBatchStatus(w, r, http.StatusOK, id, record, batchproto.Result{})
 			return
 		}
 		command = batchproto.Command{Operation: batchproto.Find, Name: "gateway-" + b.jobKey(id)}
@@ -588,7 +621,7 @@ func (b *batchServer) status(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	b.writeBatchStatus(w, http.StatusOK, id, record, result)
+	b.writeBatchStatus(w, r, http.StatusOK, id, record, result)
 }
 
 func batchReadError(w http.ResponseWriter, err error) {
@@ -621,17 +654,13 @@ func (b *batchServer) serveResults(w http.ResponseWriter, r *http.Request, id st
 		return
 	}
 	defer func() { <-b.large }()
-	file, err := os.CreateTemp("", "llm-batch-output-")
-	if err != nil {
-		writeAPIError(w, 500, "batch_spool_unavailable")
+	file, callErr := b.downloadBatch(r.Context(), record)
+	if callErr != nil {
+		batchCallError(w, callErr)
 		return
 	}
 	defer file.Close()
 	defer os.Remove(file.Name())
-	if _, err := b.call(r.Context(), record, batchproto.Command{Operation: batchproto.Download, Job: record.Job, File: file.Name()}); err != nil {
-		batchCallError(w, err)
-		return
-	}
 	if openAI != nil {
 		w.Header().Set("Content-Type", "application/x-ndjson")
 		out := &batchOutputWriter{ResponseWriter: w}
@@ -647,6 +676,19 @@ func (b *batchServer) serveResults(w http.ResponseWriter, r *http.Request, id st
 	}
 	w.Header().Set("Content-Type", "application/x-ndjson")
 	http.ServeContent(w, r, "predictions.jsonl", time.Time{}, file)
+}
+
+func (b *batchServer) downloadBatch(ctx context.Context, record batchRecord) (*os.File, *model.CallError) {
+	file, err := os.CreateTemp("", "llm-batch-output-")
+	if err != nil {
+		return nil, &model.CallError{Status: 500, Code: "batch_spool_unavailable"}
+	}
+	if _, callErr := b.call(ctx, record, batchproto.Command{Operation: batchproto.Download, Job: record.Job, File: file.Name()}); callErr != nil {
+		file.Close()
+		os.Remove(file.Name())
+		return nil, callErr
+	}
+	return file, nil
 }
 
 type batchOutputWriter struct {

@@ -26,9 +26,11 @@ type batchTestExecutor struct {
 	openRouter  bool
 	output      string
 	prepared    string
+	prepareWith string
+	rejectOnce  bool
 }
 
-func (e *batchTestExecutor) Do(_ context.Context, _ model.Target, req model.ExecuteRequest) ([]byte, *model.CallError) {
+func (e *batchTestExecutor) Do(_ context.Context, target model.Target, req model.ExecuteRequest) ([]byte, *model.CallError) {
 	var cmd batch.Command
 	if req.Kind != model.RequestBatch || !req.SingleAttempt || json.Unmarshal(req.Body, &cmd) != nil {
 		return nil, &model.CallError{Status: 500}
@@ -44,6 +46,10 @@ func (e *batchTestExecutor) Do(_ context.Context, _ model.Target, req model.Exec
 		return []byte("{}"), nil
 	case batch.Submit:
 		e.submissions++
+		if e.rejectOnce {
+			e.rejectOnce = false
+			return nil, &model.CallError{Status: 429, Code: "batch_upstream_rejected"}
+		}
 		if e.openRouter {
 			break
 		}
@@ -56,6 +62,7 @@ func (e *batchTestExecutor) Do(_ context.Context, _ model.Target, req model.Exec
 			return nil, &model.CallError{Status: 500}
 		}
 		e.prepared = string(body)
+		e.prepareWith = target.Provider
 	case batch.Download:
 		data := "{\"status\":\"\"}\n"
 		if e.openRouter {
@@ -73,6 +80,62 @@ func (e *batchTestExecutor) Do(_ context.Context, _ model.Target, req model.Exec
 		return nil, &model.CallError{Status: 500}
 	}
 	return marshalBatch(result), nil
+}
+
+func TestInlinePhotoBatchUsesCallerURLAndKeepsIdentity(t *testing.T) {
+	exec := &batchTestExecutor{openRouter: true, rejectOnce: true, output: `{"custom_id":"1","response":{"status_code":200,"body":{"choices":[{"finish_reason":"stop","message":{"content":"123"}}]}}}` + "\n"}
+	cfg := &config.CompiledConfig{Raw: config.Config{Batch: &config.BatchConfig{
+		Client: "worker", Model: "smart", Bucket: "legacy-bucket", StorageProvider: "legacy-storage", Prefix: "batches",
+		StateDir: filepath.Join(t.TempDir(), "state"), Routes: map[string]config.BatchRoute{
+			"smart": {Provider: "or", Native: "deepseek/model", Backend: "openrouter", ImageProviders: []string{"sail-research"}},
+		},
+	}}, ClientKeys: map[string]string{"worker": "token"}}
+	srv := &Server{config: cfg, mux: http.NewServeMux()}
+	if err := srv.EnableBatch(exec); err != nil {
+		t.Fatal(err)
+	}
+	const id = "0123456789abcdef0123456789abcdef"
+	request := func(method, path, body string) *httptest.ResponseRecorder {
+		t.Helper()
+		r := httptest.NewRequest(method, path, strings.NewReader(body))
+		r.Header.Set("Authorization", "Bearer token")
+		if method == http.MethodPost {
+			r.Header.Set("Idempotency-Key", id)
+		}
+		w := httptest.NewRecorder()
+		srv.ServeHTTP(w, r)
+		return w
+	}
+	submit := func(image string) *httptest.ResponseRecorder {
+		return request(http.MethodPost, "/v1/batches", `{"endpoint":"/v1/chat/completions","model":"smart","requests":[{"custom_id":"photo-1","body":{"messages":[{"role":"user","content":[{"type":"text","text":"Describe"},{"type":"image_url","image_url":{"url":"`+image+`"}}]}],"response_format":{"type":"json_schema","json_schema":{"name":"caption","strict":true,"schema":{"type":"integer"}}}}}]}`)
+	}
+	if w := submit("batch-file://photos/item.png"); w.Code != http.StatusBadRequest || exec.submissions != 0 {
+		t.Fatalf("managed URL in inline batch: %d, %s", w.Code, w.Body)
+	}
+	const original = "https://objects.example.test/room.png?signature=first"
+	if w := submit(original); w.Code != http.StatusTooManyRequests {
+		t.Fatalf("rejected submit: %d, %s", w.Code, w.Body)
+	}
+	const refreshed = "https://objects.example.test/room.png?signature=refreshed"
+	if w := submit(refreshed); w.Code != http.StatusAccepted || !strings.Contains(w.Body.String(), `"id":"`+id+`"`) {
+		t.Fatalf("fresh submit: %d, %s", w.Code, w.Body)
+	}
+	if exec.prepareWith != "or" || !strings.Contains(exec.prepared, refreshed) || strings.Contains(exec.prepared, original) {
+		t.Fatal("expected refreshed URL to reach the OpenRouter provider unchanged")
+	}
+	if w := submit(original); w.Code != http.StatusOK || exec.submissions != 2 {
+		t.Fatalf("idempotent replay: %d, %s (%d attempts)", w.Code, w.Body, exec.submissions)
+	}
+	if w := request(http.MethodGet, "/v1/batches/"+id+"?include_results=false", ""); w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"results":null`) {
+		t.Fatalf("status-only: %d, %s", w.Code, w.Body)
+	}
+	for _, path := range []string{"/v1/batches/" + id, "/v1/files/file-out-" + id + "/content"} {
+		w := request(http.MethodGet, path, "")
+		if w.Code != http.StatusOK || !json.Valid(w.Body.Bytes()) || !strings.Contains(w.Body.String(), `"custom_id":"photo-1"`) ||
+			!strings.Contains(w.Body.String(), `"content":"123"`) {
+			t.Fatalf("results: %d, %s", w.Code, w.Body)
+		}
+	}
 }
 
 func TestOpenAIFileBatchLifecycleWithoutStorage(t *testing.T) {

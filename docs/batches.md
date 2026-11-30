@@ -65,6 +65,35 @@ retaining batch inputs and outputs.
    `custom_id` values. Each entry contains a Chat Completions response or an
    item error.
 
+## OpenRouter-style Chat Completions
+
+Send a JSON body to `POST /v1/batches` with the endpoint, a logical model
+configured for the OpenRouter backend, and inline requests.
+
+```json
+{
+  "endpoint": "/v1/chat/completions",
+  "model": "deepseek",
+  "requests": [
+    {"custom_id": "photo-1", "body": {"messages": [{"role": "user", "content": [
+      {"type": "text", "text": "Describe the room."},
+      {"type": "image_url", "image_url": {"url": "https://example.com/photo.jpg"}}
+    ]}]}}
+  ]
+}
+```
+
+Pass a signed HTTPS URL for each private photo. The client owns image storage
+and signing. This submission format uses the Chat Completions fields described
+above, including strict JSON schemas. Poll `GET /v1/batches/{id}` to receive
+inline `results` when available. Use `?include_results=false` for status-only
+polling and `GET /v1/files/{output_file_id}/content` for streaming JSONL.
+
+To retry safely, send `Idempotency-Key` with a unique 32-character lowercase hex
+value and reuse it for the same job. Once a job is accepted or its upstream
+submission is ambiguous, a replay returns its status. A definitive upstream
+rejection permits a fresh attempt with refreshed signed URLs.
+
 ## Private photos in Chat Completions batches
 
 1. Send `{"model":"smart"}` to `POST /v1/batches/prepare`. Keep the returned `id`.

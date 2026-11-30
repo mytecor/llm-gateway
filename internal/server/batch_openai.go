@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"iter"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -34,6 +35,9 @@ func (b *batchServer) openAIFilePath(id string) string {
 }
 
 func (b *batchServer) readOpenAIFile(id string) (meta openAIInputFile, err error) {
+	if record, readErr := b.readRecord(id); readErr == nil && record.Inline != nil {
+		return *record.Inline, nil
+	}
 	data, err := os.ReadFile(b.openAIFilePath(id))
 	if err == nil {
 		err = json.Unmarshal(data, &meta)
@@ -149,15 +153,32 @@ type openAIChatBatchRow struct {
 }
 
 func (b *batchServer) convertOpenAIInput(id string, input io.Reader, output io.Writer, file *openAIInputFile, workspace batchRecord) (batchRecord, error) {
+	rows := func(yield func([]byte, error) bool) {
+		scan := bufio.NewScanner(input)
+		scan.Buffer(make([]byte, 64<<10), maxRequestBody)
+		for scan.Scan() {
+			if !yield(scan.Bytes(), nil) {
+				return
+			}
+		}
+		if err := scan.Err(); err != nil {
+			yield(nil, err)
+		}
+	}
+	return b.convertChatBatchRows(id, rows, output, file, workspace, false)
+}
+
+func (b *batchServer) convertChatBatchRows(id string, rows iter.Seq2[[]byte, error], output io.Writer, file *openAIInputFile, workspace batchRecord, inline bool) (batchRecord, error) {
 	var record batchRecord
 	buffered := bufio.NewWriter(output)
 	lastSchema := ""
 	seen := make(map[string]bool)
-	scan := bufio.NewScanner(input)
-	scan.Buffer(make([]byte, 64<<10), maxRequestBody)
-	for scan.Scan() {
+	for raw, err := range rows {
+		if err != nil {
+			return record, err
+		}
 		var row openAIChatBatchRow
-		parser := json.NewDecoder(bytes.NewReader(scan.Bytes()))
+		parser := json.NewDecoder(bytes.NewReader(raw))
 		parser.DisallowUnknownFields()
 		if parser.Decode(&row) != nil || parser.Decode(new(any)) != io.EOF ||
 			row.ID == "" || len(row.ID) > 256 || seen[row.ID] || row.Method != "POST" ||
@@ -170,6 +191,12 @@ func (b *batchServer) convertOpenAIInput(id string, input io.Reader, output io.W
 			record, ok = b.newRecord(id, file.Model)
 			if !ok {
 				return record, errors.New("unknown batch model")
+			}
+			if inline {
+				if record.Backend != "openrouter" {
+					return record, errors.New("inline batch requires an OpenRouter route")
+				}
+				record.StorageProvider, record.Bucket = "", ""
 			}
 			file.Native = record.Native
 			if workspace.Model != "" {
@@ -185,7 +212,7 @@ func (b *batchServer) convertOpenAIInput(id string, input io.Reader, output io.W
 			if err := row.validateLocal(); err != nil {
 				return record, err
 			}
-			if _, err := buffered.Write(append(scan.Bytes(), '\n')); err != nil {
+			if _, err := buffered.Write(append(raw, '\n')); err != nil {
 				return record, err
 			}
 			seen[row.ID] = true
@@ -231,7 +258,7 @@ func (b *batchServer) convertOpenAIInput(id string, input io.Reader, output io.W
 		seen[row.ID] = true
 		file.IDs = append(file.IDs, row.ID)
 	}
-	if len(file.IDs) == 0 || scan.Err() != nil {
+	if len(file.IDs) == 0 {
 		return record, errors.New("empty or invalid chat batch file")
 	}
 	return record, buffered.Flush()

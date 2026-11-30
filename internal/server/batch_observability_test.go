@@ -22,7 +22,7 @@ func TestBatchStatusTelemetry(t *testing.T) {
 		t.Fatal(err)
 	}
 	out := httptest.NewRecorder()
-	b.writeBatchStatus(out, http.StatusOK, id, batchRecord{
+	b.writeBatchStatus(out, httptest.NewRequest(http.MethodGet, "/", nil), http.StatusOK, id, batchRecord{
 		Model: "smart", Backend: "openrouter", Provider: "router",
 		Metadata: map[string]string{"note": "private-batch-metadata"},
 	}, batchproto.Result{State: "JOB_STATE_PARTIALLY_SUCCEEDED", Successful: "1", Failed: "2", Error: "private-provider-error"})
