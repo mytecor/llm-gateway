@@ -477,13 +477,11 @@ func (e *Executor) doChatViaStream(ctx context.Context, providerID, nativeModel 
 	streamBody, _ = sjson.SetBytes(streamBody, "stream_options.include_usage", true)
 
 	provider := e.providers[providerID]
-	firstByteTimeout := 40 * time.Second
+	firstByteTimeout := 90 * time.Second
 	if provider.RequestTimeoutSeconds > 0 {
-		if reqTimeout := time.Duration(provider.RequestTimeoutSeconds) * time.Second; reqTimeout < firstByteTimeout {
-			firstByteTimeout = reqTimeout
-		}
+		firstByteTimeout = time.Duration(provider.RequestTimeoutSeconds) * time.Second
 	}
-	idleTimeout := 20 * time.Second
+	idleTimeout := 45 * time.Second
 
 	streamCtx, cancel := context.WithCancel(ctx)
 	defer cancel()

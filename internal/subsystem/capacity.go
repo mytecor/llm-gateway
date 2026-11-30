@@ -107,7 +107,11 @@ func (c *ProviderCapacity) ObserveOutcome(provider string, callErr *model.CallEr
 	}
 	if callErr == nil {
 		c.successStreaks[provider]++
-		if c.successStreaks[provider] >= 4 && eff < ceiling {
+		streakTarget := 4
+		if c.limits[provider] == 0 {
+			streakTarget = 2
+		}
+		if c.successStreaks[provider] >= streakTarget && eff < ceiling {
 			eff++
 			c.effectiveLimits[provider] = eff
 			c.successStreaks[provider] = 0
@@ -127,7 +131,11 @@ func (c *ProviderCapacity) ObserveOutcome(provider string, callErr *model.CallEr
 			return
 		}
 		c.lastHalved[provider] = now
-		next := max(1, eff/2)
+		floor := 1
+		if c.limits[provider] == 0 {
+			floor = 2
+		}
+		next := max(floor, eff/2)
 		if next != eff {
 			c.effectiveLimits[provider] = next
 			if c.metrics != nil {
