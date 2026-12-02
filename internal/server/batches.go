@@ -30,7 +30,10 @@ var (
 	batchPhotoPattern = regexp.MustCompile(`^photos/[a-f0-9]{64}\.(jpg|png)$`)
 )
 
-const batchInputFile = "requests.jsonl"
+const (
+	batchInputFile            = "requests.jsonl"
+	openRouterVisibilityGrace = 2 * time.Minute
+)
 
 type batchServer struct {
 	logger    *slog.Logger
@@ -630,6 +633,13 @@ func (b *batchServer) status(w http.ResponseWriter, r *http.Request) {
 	}
 	result, callErr := b.call(r.Context(), record, command)
 	if callErr != nil {
+		if isOpenRouterVisibilityLag(record, callErr) {
+			b.writeBatchStatus(w, r, http.StatusOK, id, record, batchproto.Result{
+				Job:   record.Job,
+				State: "JOB_STATE_PENDING",
+			})
+			return
+		}
 		batchCallError(w, callErr)
 		return
 	}
@@ -655,6 +665,16 @@ func (b *batchServer) status(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	b.writeBatchStatus(w, r, http.StatusOK, id, record, result)
+}
+
+func isOpenRouterVisibilityLag(record batchRecord, callErr *model.CallError) bool {
+	if record.Backend != "openrouter" || record.Job == "" || record.SubmittedAt <= 0 {
+		return false
+	}
+	if callErr == nil || callErr.Status != http.StatusNotFound {
+		return false
+	}
+	return time.Since(time.Unix(record.SubmittedAt, 0)) < openRouterVisibilityGrace
 }
 
 func batchReadError(w http.ResponseWriter, err error) {

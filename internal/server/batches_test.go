@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/mytecor/llm-gateway/client"
 	"github.com/mytecor/llm-gateway/driverproto/batch"
@@ -29,6 +30,7 @@ type batchTestExecutor struct {
 	prepareWith string
 	rejectOnce  bool
 	lostSubmit  bool
+	status404   bool
 	searches    int
 	recoveryKey string
 }
@@ -72,6 +74,9 @@ func (e *batchTestExecutor) Do(_ context.Context, target model.Target, req model
 			}
 		}
 	case batch.Status:
+		if e.status404 {
+			return nil, &model.CallError{Status: http.StatusNotFound, Code: "batch_upstream_rejected"}
+		}
 	case batch.Prepare:
 		body, err := os.ReadFile(cmd.Input)
 		if err != nil || !strings.Contains(string(body), "Batch item 1") {
@@ -411,5 +416,59 @@ func TestPreparedChatBatchMediaSchemaAndRetries(t *testing.T) {
 				t.Fatalf("invalid results: %+v", results)
 			}
 		})
+	}
+}
+
+func TestOpenRouterBatchStatusMasksInitial404(t *testing.T) {
+	exec := &batchTestExecutor{openRouter: true, status404: true}
+	stateDir := filepath.Join(t.TempDir(), "state")
+	cfg := &config.CompiledConfig{Raw: config.Config{Batch: &config.BatchConfig{
+		Client: "worker", Model: "smart", Prefix: "batch", StateDir: stateDir,
+		Routes: map[string]config.BatchRoute{"smart": {Provider: "or", Native: "deepseek/model", Backend: "openrouter"}},
+	}}, ClientKeys: map[string]string{"worker": "token"}}
+	srv := &Server{config: cfg, mux: http.NewServeMux()}
+	if err := srv.EnableBatch(exec); err != nil {
+		t.Fatal(err)
+	}
+	const id = "0123456789abcdef0123456789abcdef"
+	const input = `{"endpoint":"/v1/chat/completions","model":"smart","requests":[{"custom_id":"photo-1","body":{"messages":[{"role":"user","content":"hello"}]}}]}`
+	request := func(method, path, body string) *httptest.ResponseRecorder {
+		t.Helper()
+		r := httptest.NewRequest(method, path, strings.NewReader(body))
+		r.Header.Set("Authorization", "Bearer token")
+		if method == http.MethodPost {
+			r.Header.Set("Idempotency-Key", id)
+		}
+		w := httptest.NewRecorder()
+		srv.ServeHTTP(w, r)
+		return w
+	}
+	if w := request(http.MethodPost, "/v1/batches", input); w.Code != http.StatusAccepted {
+		t.Fatalf("submit returned %d, %s", w.Code, w.Body)
+	}
+	path := "/v1/batches/" + id + "?include_results=false"
+	if w := request(http.MethodGet, path, ""); w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"status":"validating"`) {
+		t.Fatalf("fresh 404 should return validating, got %d, %s", w.Code, w.Body)
+	}
+
+	// Once OpenRouter propagates the batch, normal status is returned.
+	exec.status404 = false
+	if w := request(http.MethodGet, path, ""); w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"status":"completed"`) {
+		t.Fatalf("propagated status returned %d, %s", w.Code, w.Body)
+	}
+
+	// Past the visibility grace period, upstream 404 is forwarded.
+	b := &batchServer{settings: *cfg.Raw.Batch}
+	rec, err := b.readRecord(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec.SubmittedAt = time.Now().Add(-openRouterVisibilityGrace - time.Minute).Unix()
+	if err := b.saveRecord(id, rec, false); err != nil {
+		t.Fatal(err)
+	}
+	exec.status404 = true
+	if w := request(http.MethodGet, path, ""); w.Code != http.StatusNotFound {
+		t.Fatalf("aged 404 should be forwarded, got %d, %s", w.Code, w.Body)
 	}
 }
