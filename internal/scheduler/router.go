@@ -116,6 +116,8 @@ func New(plan policy.RuntimePlan, deps Dependencies) *Runner {
 	for id, p := range plan.Providers {
 		if p.MaxConcurrent > 0 {
 			runner.capacity.SetLimit(id, p.MaxConcurrent)
+		} else {
+			runner.metrics.ObserveProviderCapacity(id, runner.capacity.Limit(id))
 		}
 		runner.metrics.ObserveProviderEWMATTFT(id, time.Duration(runner.scores.LatencyOf(id)*float64(time.Second)))
 	}
@@ -416,6 +418,25 @@ func (r *Runner) RunGeneration(ctx context.Context, logical string, request mode
 	return r.runGeneration(ctx, logical, request, nil, nil)
 }
 
+const minBackgroundRouteTimeout = 5 * time.Minute
+
+func effectiveRouteTimeout(ctx context.Context, routeTimeout time.Duration) time.Duration {
+	if model.RequestPriority(ctx) == model.PriorityBackground &&
+		routeTimeout > 0 && routeTimeout < minBackgroundRouteTimeout {
+		return minBackgroundRouteTimeout
+	}
+	return routeTimeout
+}
+
+// EffectiveRouteTimeout returns the route timeout adjusted for request priority.
+func (r *Runner) EffectiveRouteTimeout(ctx context.Context, logical string) time.Duration {
+	entry := r.plan.Models[logical]
+	if entry == nil {
+		return 0
+	}
+	return effectiveRouteTimeout(ctx, entry.RouteTimeout)
+}
+
 func (r *Runner) runGeneration(ctx context.Context, logical string, request model.ExecuteRequest, budget *RequestBudget, exclude map[string]bool) (*model.RunOutcome, *model.CallError) {
 	entry, ok := r.plan.Models[logical]
 	if !ok {
@@ -425,11 +446,12 @@ func (r *Runner) runGeneration(ctx context.Context, logical string, request mode
 		return nil, noCompatibleProvider()
 	}
 	runtime := newRouteRuntimeWithExclude(entry, budget, exclude)
-	if budget == nil && model.RequestPriority(ctx) == model.PriorityBackground &&
-		entry.RouteTimeout > 0 && entry.RouteTimeout < 5*time.Minute {
-		deadline := time.Now().Add(5 * time.Minute)
-		runtime.deadline = deadline
-		runtime.budget.deadline = deadline
+	if budget == nil {
+		if timeout := effectiveRouteTimeout(ctx, entry.RouteTimeout); timeout > entry.RouteTimeout {
+			deadline := r.now().Add(timeout)
+			runtime.deadline = deadline
+			runtime.budget.deadline = deadline
+		}
 	}
 	release, admitErr := r.admit(ctx, logical, runtime, request.Serial && runtime.budget.calls == 0)
 	if admitErr != nil {

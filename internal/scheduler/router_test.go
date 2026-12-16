@@ -2312,6 +2312,58 @@ func TestRouteTimeoutRecordsHealthAndCapacity(t *testing.T) {
 	}
 }
 
+func TestDynamicProviderWithoutMaxConcurrentUsesAdaptiveLimits(t *testing.T) {
+	rules := append(policytest.EntryRules([]string{"a", "b"}, 1),
+		&policy.AdmissionRule{RuleBase: policy.RuleBase{Route: "standard", Action: policy.ActionAdmission}, Dynamic: true, ReserveInteractive: 2},
+	)
+	compiled := configtest.RulesConfig(t, 2, rules)
+	for id, p := range compiled.Providers {
+		p.MaxConcurrent = 0
+		compiled.Providers[id] = p
+	}
+	runner := NewRunner(compiled.RoutingPlan(), subsystem.NewCatalog(compiled), &fakeExecutor{do: func(context.Context, model.Target, model.ExecuteRequest) ([]byte, *model.CallError) {
+		return successBody("a"), nil
+	}})
+	if got := runner.capacity.Limit("a"); got != 4 {
+		t.Fatalf("initial dynamic capacity for a = %d, want 4", got)
+	}
+	// Two providers at 4 each = 8, minus reserve_interactive 2 = 6 batch slots.
+	if got := runner.BatchCapacity("standard"); got != 6 {
+		t.Fatalf("BatchCapacity = %d, want 6", got)
+	}
+	// Repeated timeouts halve a to floor 2 (not 1).
+	now := time.Unix(1_700_000_000, 0)
+	runner.capacity = subsystem.NewProviderCapacityWithClock(runner.metrics, func() time.Time { return now })
+	runner.observeProviderOutcome("a", &model.CallError{Class: model.ErrorTimeout, Status: 504}, time.Second)
+	now = now.Add(10 * time.Second)
+	runner.observeProviderOutcome("a", &model.CallError{Class: model.ErrorTimeout, Status: 504}, time.Second)
+	if got := runner.capacity.Limit("a"); got != 2 {
+		t.Fatalf("dynamic floor after repeated timeouts = %d, want 2", got)
+	}
+}
+
+func TestEffectiveRouteTimeoutBackgroundFloor(t *testing.T) {
+	rules := append(policytest.EntryRules([]string{"a"}, 1),
+		&policy.TimeoutRule{RuleBase: policy.RuleBase{Route: "standard", Action: policy.ActionTimeout}, Duration: policy.Duration{Duration: 3 * time.Minute}},
+	)
+	compiled := configtest.RulesConfig(t, 1, rules)
+	runner := NewRunner(compiled.RoutingPlan(), subsystem.NewCatalog(compiled), &fakeExecutor{})
+	fixedNow := time.Unix(1_700_000_000, 0)
+	runner.now = func() time.Time { return fixedNow }
+
+	if got := runner.EffectiveRouteTimeout(context.Background(), "standard"); got != 3*time.Minute {
+		t.Fatalf("normal EffectiveRouteTimeout = %v, want 3m", got)
+	}
+	bgCtx := model.WithPriority(context.Background(), model.PriorityBackground)
+	if got := runner.EffectiveRouteTimeout(bgCtx, "standard"); got != 5*time.Minute {
+		t.Fatalf("background EffectiveRouteTimeout = %v, want 5m", got)
+	}
+	run := runner.NewRequestRun(bgCtx, "standard")
+	if got := run.budget.deadline.Sub(fixedNow); got != 5*time.Minute {
+		t.Fatalf("NewRequestRun background budget deadline = %v, want 5m", got)
+	}
+}
+
 // warmHedge supplies successful branch observations without sleeping or changing policy.
 func warmHedge(runner *Runner, native string, stream bool, latency time.Duration, providers ...string) {
 	for _, provider := range providers {

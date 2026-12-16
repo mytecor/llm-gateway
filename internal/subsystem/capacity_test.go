@@ -98,3 +98,27 @@ func TestCapacityAIMDDebouncesConcurrentFailures(t *testing.T) {
 		t.Fatalf("after cooldown elapsed limit = %d, want 4", got)
 	}
 }
+
+func TestCapacityDynamicWithoutConfiguredLimit(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0)
+	c := NewProviderCapacityWithClock(nil, func() time.Time { return now })
+	if got := c.Limit("dyn"); got != defaultInitialCapacity {
+		t.Fatalf("initial dynamic limit = %d, want %d", got, defaultInitialCapacity)
+	}
+	// Congestion halves down to dynamic floor 2 (never 1).
+	c.ObserveOutcome("dyn", &model.CallError{Class: model.ErrorTimeout, Status: 504})
+	if got := c.Limit("dyn"); got != 2 {
+		t.Fatalf("after first timeout limit = %d, want 2", got)
+	}
+	now = now.Add(defaultCapacityHalveCooldown)
+	c.ObserveOutcome("dyn", &model.CallError{Class: model.ErrorTimeout, Status: 504})
+	if got := c.Limit("dyn"); got != 2 {
+		t.Fatalf("after second timeout limit = %d, want floor 2", got)
+	}
+	// Dynamic providers recover +1 after 2 consecutive successes.
+	c.ObserveOutcome("dyn", nil)
+	c.ObserveOutcome("dyn", nil)
+	if got := c.Limit("dyn"); got != 3 {
+		t.Fatalf("after 2 successes limit = %d, want 3", got)
+	}
+}

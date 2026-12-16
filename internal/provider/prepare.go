@@ -112,8 +112,8 @@ func Prepare(ctx context.Context, provider Provider) (Provider, error) {
 		provider.Cooldown.Duration = 15 * time.Second
 	}
 
-	if provider.MaxConcurrent <= 0 {
-		provider.MaxConcurrent = 16
+	if provider.MaxConcurrent < 0 {
+		return Provider{}, fmt.Errorf("provider %q: max_concurrent must not be negative", provider.ID)
 	}
 	return provider, nil
 }

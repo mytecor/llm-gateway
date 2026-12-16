@@ -152,6 +152,7 @@ func TestGatewayBatchUsesFullProviderCapacityAndYieldsToRealtime(t *testing.T) {
 	defer cancel()
 
 	cfg := strictConfig()
+	cfg.Providers[0].MaxConcurrent = 8
 	cfg.Rules = nil
 	zero := 0
 	maxPending := 8

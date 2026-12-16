@@ -15,7 +15,7 @@ import (
 
 func (s *Server) strictInference(writer http.ResponseWriter, request *http.Request, logical string, executeRequest model.ExecuteRequest, contract *structured.Contract, stream bool, started time.Time) {
 	route := s.config.Models[logical]
-	ctx, cancel := structured.Deadline(request.Context(), started, route.RouteTimeout)
+	ctx, cancel := structured.Deadline(request.Context(), started, s.runner.EffectiveRouteTimeout(request.Context(), logical))
 	defer cancel()
 	var sink *sseStreamSink
 	if stream {

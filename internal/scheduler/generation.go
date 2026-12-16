@@ -19,7 +19,15 @@ type RequestRun struct {
 }
 
 func (r *Runner) NewRequestRun(ctx context.Context, logical string) *RequestRun {
-	runtime := newRouteRuntime(r.plan.Models[logical])
+	entry := r.plan.Models[logical]
+	runtime := newRouteRuntime(entry)
+	if entry != nil {
+		if timeout := effectiveRouteTimeout(ctx, entry.RouteTimeout); timeout > entry.RouteTimeout {
+			deadline := r.now().Add(timeout)
+			runtime.deadline = deadline
+			runtime.budget.deadline = deadline
+		}
+	}
 	if deadline, ok := ctx.Deadline(); ok && (runtime.budget.deadline.IsZero() || deadline.Before(runtime.budget.deadline)) {
 		runtime.budget.deadline = deadline
 	}
