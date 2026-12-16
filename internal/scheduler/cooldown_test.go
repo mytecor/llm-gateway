@@ -546,3 +546,60 @@ func TestSchedulerStreamVsNonStreamBalanceIsolation(t *testing.T) {
 	}
 	streamHandle.Cancel()
 }
+
+func TestAdaptiveCooldownSkipsSingleTransientOnHealthyProvider(t *testing.T) {
+	compiled := configtest.RulesConfig(t, 1, policytest.EntryRules([]string{"a"}, 1))
+	now := time.Unix(1_700_000_000, 0)
+	scores := subsystem.NewScoreStore(func() time.Time { return now }, nil)
+	runner := New(compiled.RoutingPlan(), Dependencies{
+		Catalog: subsystem.NewCatalog(compiled),
+		Executor: &fakeExecutor{},
+		Scores:  scores,
+	})
+	defer runner.Close()
+	runner.now = func() time.Time { return now }
+
+	// Seed 10 recent successes so provider "a" is proven healthy.
+	for range 10 {
+		scores.Observe("a", nil, 500*time.Millisecond)
+		runner.record(context.Background(), "a", "m", nil)
+	}
+
+	// 1st isolated timeout must NOT black out the healthy provider.
+	scores.Observe("a", &model.CallError{Class: model.ErrorTimeout, Status: 504}, 0)
+	runner.record(context.Background(), "a", "m", &model.CallError{Class: model.ErrorTimeout, Status: 504})
+	if until := runner.cooldownUntil("a", "m"); !until.IsZero() {
+		t.Fatalf("isolated timeout on healthy provider triggered cooldown until %v", until)
+	}
+
+	// A success resets the consecutive failure counter.
+	scores.Observe("a", nil, 500*time.Millisecond)
+	runner.record(context.Background(), "a", "m", nil)
+
+	// Another single isolated timeout still skips cooldown.
+	scores.Observe("a", &model.CallError{Class: model.ErrorTimeout, Status: 504}, 0)
+	runner.record(context.Background(), "a", "m", &model.CallError{Class: model.ErrorTimeout, Status: 504})
+	if until := runner.cooldownUntil("a", "m"); !until.IsZero() {
+		t.Fatalf("isolated timeout after recovery triggered cooldown until %v", until)
+	}
+
+	// 2nd consecutive failure MUST enter cooldown.
+	scores.Observe("a", &model.CallError{Class: model.ErrorTimeout, Status: 504}, 0)
+	runner.record(context.Background(), "a", "m", &model.CallError{Class: model.ErrorTimeout, Status: 504})
+	if until := runner.cooldownUntil("a", "m"); until.IsZero() {
+		t.Fatal("expected 2nd consecutive failure to enter cooldown")
+	}
+
+	// Explicit Retry-After or auth/billing error must ALWAYS enter cooldown immediately, even when healthy.
+	runner.record(context.Background(), "a", "m", nil)
+	runner.record(context.Background(), "a", "m", &model.CallError{Class: model.ErrorRateLimit, Status: 429, RetryAfter: 5 * time.Second})
+	if until := runner.cooldownUntil("a", "m"); until.IsZero() {
+		t.Fatal("expected explicit Retry-After to enter cooldown even on healthy provider")
+	}
+
+	runner.record(context.Background(), "a", "m", nil)
+	runner.record(context.Background(), "a", "m", &model.CallError{Class: model.ErrorUpstream, Status: 402})
+	if until := runner.cooldownUntil("a", "m"); until.IsZero() {
+		t.Fatal("expected 402 billing error to enter cooldown even on healthy provider")
+	}
+}

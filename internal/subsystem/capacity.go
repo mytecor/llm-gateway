@@ -93,7 +93,9 @@ func (c *ProviderCapacity) SetLimit(provider string, n int) {
 
 // ObserveOutcome adjusts the provider's effective concurrency limit using AIMD:
 // consecutive successes gently probe upward toward the configured ceiling, while
-// congestion/timeout/5xx failures halve the effective limit (floor 1).
+// rate limits halve capacity (down to floor 1) and transient timeouts/5xx apply
+// gentler backoff on dynamic providers (3/4, floor 2) so stray upstream errors
+// do not collapse healthy pools.
 func (c *ProviderCapacity) ObserveOutcome(provider string, callErr *model.CallError) {
 	if provider == "" {
 		return
@@ -131,11 +133,15 @@ func (c *ProviderCapacity) ObserveOutcome(provider string, callErr *model.CallEr
 			return
 		}
 		c.lastHalved[provider] = now
-		floor := 1
-		if c.limits[provider] == 0 {
-			floor = 2
+		var next int
+		if c.limits[provider] == 0 && callErr.Class != model.ErrorRateLimit {
+			// Dynamic provider hit a timeout/5xx/connection error rather than an explicit 429:
+			// step down by 25% (at least 1) with floor 2 instead of halving aggressively.
+			step := max(1, eff/4)
+			next = max(2, eff-step)
+		} else {
+			next = max(1, eff/2)
 		}
-		next := max(floor, eff/2)
 		if next != eff {
 			c.effectiveLimits[provider] = next
 			if c.metrics != nil {

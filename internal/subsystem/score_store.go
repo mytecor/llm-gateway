@@ -297,6 +297,29 @@ func (s *ScoreStore) Healthy(provider string, window time.Duration, errorBudget 
 	return s.health(provider, window, errorBudget) > 0
 }
 
+// WindowCounts returns the observed total and health-error counts for provider
+// over the given sliding window.
+func (s *ScoreStore) WindowCounts(provider string, window time.Duration) (total, failures uint64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	score, ok := s.providers[provider]
+	if !ok {
+		return 0, 0
+	}
+	now := s.now()
+	if window <= 0 || window > s.retention {
+		window = s.retention
+	}
+	cutoff := now.Add(-window)
+	for _, bucket := range score.buckets {
+		if bucket.latest.After(cutoff) && !bucket.latest.After(now) {
+			total += bucket.total
+			failures += bucket.failures
+		}
+	}
+	return total, failures
+}
+
 // baseWeight resolves the static per-provider weight of a target for the
 // balance policy: an explicit policy weight wins; without one every provider
 // carries the same weight (1). Provider priority is deliberately not a base

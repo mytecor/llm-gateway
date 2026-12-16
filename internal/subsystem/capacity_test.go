@@ -105,20 +105,31 @@ func TestCapacityDynamicWithoutConfiguredLimit(t *testing.T) {
 	if got := c.Limit("dyn"); got != defaultInitialCapacity {
 		t.Fatalf("initial dynamic limit = %d, want %d", got, defaultInitialCapacity)
 	}
-	// Congestion halves down to dynamic floor 2 (never 1).
+	// Timeouts/5xx step down gently by 25% (at least 1) down to dynamic floor 2.
 	c.ObserveOutcome("dyn", &model.CallError{Class: model.ErrorTimeout, Status: 504})
-	if got := c.Limit("dyn"); got != 2 {
-		t.Fatalf("after first timeout limit = %d, want 2", got)
+	if got := c.Limit("dyn"); got != 3 {
+		t.Fatalf("after first timeout limit = %d, want 3", got)
 	}
 	now = now.Add(defaultCapacityHalveCooldown)
 	c.ObserveOutcome("dyn", &model.CallError{Class: model.ErrorTimeout, Status: 504})
 	if got := c.Limit("dyn"); got != 2 {
-		t.Fatalf("after second timeout limit = %d, want floor 2", got)
+		t.Fatalf("after second timeout limit = %d, want 2", got)
+	}
+	now = now.Add(defaultCapacityHalveCooldown)
+	c.ObserveOutcome("dyn", &model.CallError{Class: model.ErrorTimeout, Status: 504})
+	if got := c.Limit("dyn"); got != 2 {
+		t.Fatalf("after third timeout limit = %d, want floor 2", got)
 	}
 	// Dynamic providers recover +1 after 2 consecutive successes.
 	c.ObserveOutcome("dyn", nil)
 	c.ObserveOutcome("dyn", nil)
 	if got := c.Limit("dyn"); got != 3 {
 		t.Fatalf("after 2 successes limit = %d, want 3", got)
+	}
+	// Explicit 429 halves aggressively and can reach floor 1 for 1-slot providers.
+	now = now.Add(defaultCapacityHalveCooldown)
+	c.ObserveOutcome("dyn", &model.CallError{Class: model.ErrorRateLimit, Status: 429})
+	if got := c.Limit("dyn"); got != 1 {
+		t.Fatalf("after 429 limit = %d, want 1", got)
 	}
 }

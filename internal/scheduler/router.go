@@ -32,6 +32,7 @@ type Runner struct {
 	probeSeq     uint64
 	authStreaks  map[string]int
 	failStreaks  map[cooldownKey]int
+	consecFails  map[cooldownKey]int
 	leases       *subsystem.LeaseStore
 	scores       *subsystem.ScoreStore
 	hedgeLatency *subsystem.HedgeLatencyStore
@@ -104,7 +105,8 @@ func New(plan policy.RuntimePlan, deps Dependencies) *Runner {
 		now: time.Now, sleep: sleepContext, cooling: make(map[cooldownKey]time.Time),
 		retryAfter: make(map[cooldownKey]time.Time), halfOpen: make(map[cooldownKey]*halfOpenState),
 		authStreaks: make(map[string]int), failStreaks: make(map[cooldownKey]int),
-		metrics: deps.Metrics, capacity: deps.Capacity, scores: deps.Scores,
+		consecFails: make(map[cooldownKey]int),
+		metrics:     deps.Metrics, capacity: deps.Capacity, scores: deps.Scores,
 		hedgeLatency: deps.HedgeLatency,
 		leases:       deps.Leases, affinity: deps.Affinity, admission: deps.Admission, ownsAffinity: ownsAffinity,
 	}
@@ -723,6 +725,10 @@ func (r *Runner) record(ctx context.Context, providerID, nativeModel string, cal
 	key := cooldownKey{provider: providerID, model: nativeModel}
 	providerKey := cooldownKey{provider: providerID, model: ""}
 	before := r.cooldownUntil(providerID, nativeModel)
+	var recentTotal, recentFailures uint64
+	if callErr != nil && r.scores != nil {
+		recentTotal, recentFailures = r.scores.WindowCounts(providerID, 2*time.Minute)
+	}
 	r.mu.Lock()
 	newUntil := time.Time{}
 	var cooldown time.Duration
@@ -745,48 +751,64 @@ func (r *Runner) record(ctx context.Context, providerID, nativeModel string, cal
 		delete(r.authStreaks, providerID)
 		delete(r.failStreaks, key)
 		delete(r.failStreaks, providerKey)
+		delete(r.consecFails, key)
 	} else if policy.AllRetryableClasses()[callErr.Class] {
 		delete(r.halfOpen, key)
 		delete(r.halfOpen, providerKey)
-		cooldown = max(r.plan.Providers[providerID].Cooldown, callErr.RetryAfter)
-		if wasHalfOpen && cooldown > 0 {
-			streak := r.failStreaks[key] + 1
-			r.failStreaks[key] = streak
-			expCooldown := cooldown << min(streak, 4)
-			if expCooldown > 5*time.Minute {
-				expCooldown = 5 * time.Minute
+		consec := r.consecFails[key] + 1
+		r.consecFails[key] = consec
+		// A single isolated transient error on a proven-healthy provider (5+ recent
+		// observations with <25% error rate) does not black out the whole provider
+		// for cooldown; AIMD capacity and balance scoring absorb it softly.
+		// Auth/billing errors, explicit Retry-After, failed half-open probes, and
+		// consecutive or elevated failures always enter cooldown immediately.
+		isolatedHealthy := !wasHalfOpen &&
+			!isAuthBillingStatus(callErr.Status) &&
+			callErr.RetryAfter == 0 &&
+			consec < 2 &&
+			recentTotal >= 5 &&
+			float64(recentFailures)/float64(recentTotal) < 0.25
+		if !isolatedHealthy {
+			cooldown = max(r.plan.Providers[providerID].Cooldown, callErr.RetryAfter)
+			if wasHalfOpen && cooldown > 0 {
+				streak := r.failStreaks[key] + 1
+				r.failStreaks[key] = streak
+				expCooldown := cooldown << min(streak, 4)
+				if expCooldown > 5*time.Minute {
+					expCooldown = 5 * time.Minute
+				}
+				if cooldown < expCooldown {
+					cooldown = expCooldown
+				}
+			} else if !wasHalfOpen {
+				delete(r.failStreaks, key)
 			}
-			if cooldown < expCooldown {
-				cooldown = expCooldown
+			// Auth/billing failures (401/402/403) affect the entire provider across models
+			// and back off exponentially (10m -> 20m -> 40m -> ... -> 6h) so dead keys
+			// or empty balances stop poisoning live requests every 10 minutes.
+			if isAuthBillingStatus(callErr.Status) {
+				const (
+					authBillingCooldown    = 10 * time.Minute
+					maxAuthBillingCooldown = 6 * time.Hour
+				)
+				streak := r.authStreaks[providerID] + 1
+				r.authStreaks[providerID] = streak
+				shift := min(streak-1, 6)
+				expCooldown := authBillingCooldown << shift
+				if expCooldown > maxAuthBillingCooldown {
+					expCooldown = maxAuthBillingCooldown
+				}
+				if cooldown < expCooldown {
+					cooldown = expCooldown
+				}
+				key = providerKey
 			}
-		} else if !wasHalfOpen {
-			delete(r.failStreaks, key)
+			if callErr.RetryAfter > 0 {
+				r.retryAfter[key] = r.now().Add(callErr.RetryAfter)
+			}
+			newUntil = r.now().Add(cooldown)
+			r.cooling[key] = newUntil
 		}
-		// Auth/billing failures (401/402/403) affect the entire provider across models
-		// and back off exponentially (10m -> 20m -> 40m -> ... -> 6h) so dead keys
-		// or empty balances stop poisoning live requests every 10 minutes.
-		if isAuthBillingStatus(callErr.Status) {
-			const (
-				authBillingCooldown    = 10 * time.Minute
-				maxAuthBillingCooldown = 6 * time.Hour
-			)
-			streak := r.authStreaks[providerID] + 1
-			r.authStreaks[providerID] = streak
-			shift := min(streak-1, 6)
-			expCooldown := authBillingCooldown << shift
-			if expCooldown > maxAuthBillingCooldown {
-				expCooldown = maxAuthBillingCooldown
-			}
-			if cooldown < expCooldown {
-				cooldown = expCooldown
-			}
-			key = providerKey
-		}
-		if callErr.RetryAfter > 0 {
-			r.retryAfter[key] = r.now().Add(callErr.RetryAfter)
-		}
-		newUntil = r.now().Add(cooldown)
-		r.cooling[key] = newUntil
 	}
 	r.mu.Unlock()
 	if wasHalfOpen {
