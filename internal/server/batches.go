@@ -840,7 +840,7 @@ func normalizeBatchRow(raw []byte, record batchRecord) []byte {
 		return nil
 	}
 	file := parts[1].File
-	if record.Backend == "openrouter" && publicBatchHTTPS(file.URI) {
+	if record.Backend == "openrouter" && (publicBatchHTTPS(file.URI) || inlineBatchImageDataURI(file.URI)) {
 		return marshalBatch(row)
 	}
 	name, ok := strings.CutPrefix(file.URI, record.storagePrefix()+"/")
@@ -859,6 +859,15 @@ func publicBatchHTTPS(raw string) bool {
 	parsed, err := url.Parse(raw)
 	return err == nil && parsed.Scheme == "https" && parsed.User == nil && parsed.Hostname() != "" &&
 		parsed.Fragment == "" && (parsed.Port() == "" || parsed.Port() == "443")
+}
+
+func inlineBatchImageDataURI(raw string) bool {
+	for _, prefix := range []string{"data:image/jpeg;base64,", "data:image/png;base64,"} {
+		if payload, ok := strings.CutPrefix(raw, prefix); ok {
+			return len(payload) > 0 && !strings.ContainsAny(payload, " \t\r\n")
+		}
+	}
+	return false
 }
 
 func installBatchInput(src, dst string) error {

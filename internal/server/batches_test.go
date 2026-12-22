@@ -175,6 +175,9 @@ func TestInlinePhotoBatchUsesCallerURLAndKeepsIdentity(t *testing.T) {
 	if w := submit("batch-file://photos/item.png"); w.Code != http.StatusBadRequest || exec.submissions != 0 {
 		t.Fatalf("managed URL in inline batch: %d, %s", w.Code, w.Body)
 	}
+	if !inlineBatchImageDataURI("data:image/jpeg;base64,/9j/4AAQ") || !inlineBatchImageDataURI("data:image/png;base64,iVBORw0K") || inlineBatchImageDataURI("data:image/jpeg;base64,") || inlineBatchImageDataURI("data:text/plain;base64,YQ==") {
+		t.Fatal("unexpected inlineBatchImageDataURI validation")
+	}
 	const original = "https://objects.example.test/room.png?signature=first"
 	if w := submit(original); w.Code != http.StatusTooManyRequests {
 		t.Fatalf("rejected submit: %d, %s", w.Code, w.Body)
